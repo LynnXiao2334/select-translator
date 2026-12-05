@@ -1,0 +1,13 @@
+# 含有 DeepSeek API Key，绝对不要上传 / Contains your DeepSeek API key - never commit
+config.ini
+
+# 编译产物 / Build output
+*.exe
+*.pdb
+
+# 旧版本备份 / Old version backup
+v1/
+
+# Windows 系统文件 / Windows files
+Thumbs.db
+desktop.ini

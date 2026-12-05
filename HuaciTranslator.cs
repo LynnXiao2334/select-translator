@@ -1,0 +1,1444 @@
+// 划词翻译 HuaciTranslator v0.2
+// 选中文字 -> 点浮动“译”按钮 或 按热键 -> 谷歌 / DeepSeek 中英互译 -> 鼠标旁浮窗显示
+// 只用 .NET Framework 4.x 自带的库，用 Windows 自带的 csc.exe 编译（C# 5 语法）。
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: System.Reflection.AssemblyTitle("HuaciTranslator")]
+[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
+
+namespace HuaciTranslator
+{
+    static class Program
+    {
+        [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+        [STAThread]
+        static void Main()
+        {
+            bool created;
+            using (Mutex m = new Mutex(true, "HuaciTranslator_SingleInstance", out created))
+            {
+                if (!created)
+                {
+                    MessageBox.Show("划词翻译已经在运行了，请看右下角托盘图标。", "划词翻译");
+                    return;
+                }
+                try { SetProcessDPIAware(); } catch { }
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new TrayApp());
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 配置
+    class Config
+    {
+        public string ApiKey = "";
+        public string BaseUrl = "https://api.deepseek.com";
+        public string Model = "deepseek-flash";
+        public string Hotkey = "Ctrl+Alt+T";
+        public string Engine = "google";        // google | deepseek
+        public bool SelectionButton = true;
+        public bool Fallback = true;            // 谷歌连不上时自动改用 DeepSeek（需已填 Key）
+        public int MaxChars = 4000;
+        public bool WordMode = true;
+        public int FontSize = 11;
+
+        public bool HasKey { get { return ApiKey.Length > 0; } }
+
+        public static string Dir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
+        public static string FilePath { get { return Path.Combine(Dir, "config.ini"); } }
+
+        static bool Bool(string v) { v = v.ToLowerInvariant(); return v == "1" || v == "true" || v == "yes" || v == "on"; }
+
+        public static Config Load()
+        {
+            Config c = new Config();
+            if (File.Exists(FilePath))
+            {
+                foreach (string raw in File.ReadAllLines(FilePath, Encoding.UTF8))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";") || line.StartsWith("[")) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                    string v = line.Substring(eq + 1).Trim();
+                    int n;
+                    switch (k)
+                    {
+                        case "api_key": c.ApiKey = v; break;
+                        case "base_url": if (v.Length > 0) c.BaseUrl = v.TrimEnd('/'); break;
+                        case "model": if (v.Length > 0) c.Model = v; break;
+                        case "hotkey": c.Hotkey = v; break;
+                        case "engine": c.Engine = v.ToLowerInvariant().StartsWith("deep") ? "deepseek" : "google"; break;
+                        case "selection_button": c.SelectionButton = Bool(v); break;
+                        case "fallback": c.Fallback = Bool(v); break;
+                        case "max_chars": if (int.TryParse(v, out n) && n > 0) c.MaxChars = n; break;
+                        case "word_mode": c.WordMode = Bool(v); break;
+                        case "font_size": if (int.TryParse(v, out n) && n >= 8 && n <= 30) c.FontSize = n; break;
+                    }
+                }
+            }
+            if (c.ApiKey.Length == 0 || c.ApiKey.StartsWith("在这里"))
+            {
+                string env = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+                c.ApiKey = string.IsNullOrEmpty(env) ? "" : env.Trim();
+            }
+            return c;
+        }
+
+        // 修改（或追加）配置文件里的一项，保留其他内容和注释
+        public static void Set(string key, string value)
+        {
+            EnsureFile();
+            List<string> lines = new List<string>(File.ReadAllLines(FilePath, Encoding.UTF8));
+            bool done = false;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string t = lines[i].Trim();
+                int eq = t.IndexOf('=');
+                if (t.StartsWith("#") || eq <= 0) continue;
+                if (t.Substring(0, eq).Trim().ToLowerInvariant() == key) { lines[i] = key + " = " + value; done = true; break; }
+            }
+            if (!done) { lines.Add(""); lines.Add(key + " = " + value); }
+            File.WriteAllLines(FilePath, lines.ToArray(), new UTF8Encoding(true));
+        }
+
+        public static void EnsureFile()
+        {
+            if (File.Exists(FilePath)) return;
+            string tpl =
+                "# 划词翻译 配置文件（改完保存后，在托盘图标右键点「重新加载配置」）\r\n" +
+                "\r\n" +
+                "# 翻译引擎：google（免费，无需 Key）或 deepseek（需要下面的 api_key）\r\n" +
+                "engine = google\r\n" +
+                "\r\n" +
+                "# DeepSeek API Key，在 https://platform.deepseek.com/api_keys 创建，形如 sk-xxxx（只用谷歌可以不填）\r\n" +
+                "api_key = 在这里填入你的Key\r\n" +
+                "\r\n" +
+                "# 选中文字后，在鼠标旁显示一个“译”按钮（1 开，0 关）\r\n" +
+                "selection_button = 1\r\n" +
+                "\r\n" +
+                "# 热键（留空则不用热键）：Ctrl / Alt / Shift / Win 加字母、数字或 F1~F12，例如 Ctrl+Alt+T\r\n" +
+                "hotkey = Ctrl+Alt+T\r\n" +
+                "\r\n" +
+                "# 谷歌连不上时，自动改用 DeepSeek（需要已填 api_key）\r\n" +
+                "fallback = 1\r\n" +
+                "\r\n" +
+                "# DeepSeek 模型：deepseek-flash（便宜快速，推荐）或 deepseek-v4-pro（更强，更贵）\r\n" +
+                "model = deepseek-flash\r\n" +
+                "base_url = https://api.deepseek.com\r\n" +
+                "\r\n" +
+                "# 单次最多翻译多少字\r\n" +
+                "max_chars = 4000\r\n" +
+                "\r\n" +
+                "# 选中单个英文单词时，显示词典式释义（1 开，0 关）\r\n" +
+                "word_mode = 1\r\n" +
+                "\r\n" +
+                "# 浮窗字号\r\n" +
+                "font_size = 11\r\n";
+            File.WriteAllText(FilePath, tpl, new UTF8Encoding(true));
+        }
+    }
+
+    // ---------------------------------------------------------------- 热键
+    class HotkeyWindow : NativeWindow, IDisposable
+    {
+        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        const int WM_HOTKEY = 0x0312;
+        const int ID = 0x5A11;
+        bool registered;
+        public event EventHandler Pressed;
+
+        public HotkeyWindow() { CreateHandle(new CreateParams()); }
+
+        // 返回 null 表示成功，否则返回错误说明
+        public string Register(string spec)
+        {
+            Unregister();
+            uint mods; uint vk; string err;
+            if (!Parse(spec, out mods, out vk, out err)) return err;
+            mods |= 0x4000; // MOD_NOREPEAT
+            if (!RegisterHotKey(Handle, ID, mods, vk))
+                return "热键 " + spec + " 被其他软件占用了，请在配置里换一个。";
+            registered = true;
+            return null;
+        }
+
+        public void Unregister()
+        {
+            if (registered) { UnregisterHotKey(Handle, ID); registered = false; }
+        }
+
+        static bool Parse(string spec, out uint mods, out uint vk, out string err)
+        {
+            mods = 0; vk = 0; err = null;
+            foreach (string p0 in spec.Split('+'))
+            {
+                string p = p0.Trim().ToUpperInvariant();
+                if (p == "CTRL" || p == "CONTROL") mods |= 0x2;
+                else if (p == "ALT") mods |= 0x1;
+                else if (p == "SHIFT") mods |= 0x4;
+                else if (p == "WIN") mods |= 0x8;
+                else if (p.Length == 1 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= '0' && p[0] <= '9'))) vk = p[0];
+                else if (p.StartsWith("F") && p.Length <= 3)
+                {
+                    int f;
+                    if (int.TryParse(p.Substring(1), out f) && f >= 1 && f <= 12) vk = (uint)(0x70 + f - 1);
+                }
+                else if (p == "SPACE") vk = 0x20;
+                else if (p == "`" || p == "OEM3") vk = 0xC0;
+            }
+            if (vk == 0) { err = "热键格式看不懂：" + spec + "（例：Ctrl+Alt+T）"; return false; }
+            if (mods == 0 && !(vk >= 0x70 && vk <= 0x7B)) { err = "热键至少要带一个 Ctrl/Alt/Shift/Win：" + spec; return false; }
+            return true;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == ID && Pressed != null) Pressed(this, EventArgs.Empty);
+            base.WndProc(ref m);
+        }
+
+        public void Dispose() { Unregister(); DestroyHandle(); }
+    }
+
+    // ---------------------------------------------------------------- 取选中文字
+    static class SelectionGrabber
+    {
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+        [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+        const uint KEYUP = 0x2;
+
+        static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        static bool AnyModifierDown()
+        {
+            return Down(0x10) || Down(0x11) || Down(0x12) || Down(0x5B) || Down(0x5C);
+        }
+
+        static IDataObject Backup()
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    IDataObject src = Clipboard.GetDataObject();
+                    if (src == null) return null;
+                    DataObject copy = new DataObject();
+                    int count = 0;
+                    foreach (string f in src.GetFormats(false))
+                    {
+                        try
+                        {
+                            object o = src.GetData(f, false);
+                            if (o != null) { copy.SetData(f, false, o); count++; }
+                        }
+                        catch { }
+                    }
+                    return count > 0 ? copy : null;
+                }
+                catch (ExternalException) { Thread.Sleep(30); }
+            }
+            return null;
+        }
+
+        static void Restore(IDataObject data)
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    if (data == null) Clipboard.Clear();
+                    else Clipboard.SetDataObject(data, true, 3, 50);
+                    return;
+                }
+                catch (Exception) { Thread.Sleep(30); }
+            }
+        }
+
+        static string TryGetText()
+        {
+            try { return Clipboard.ContainsText() ? Clipboard.GetText() : null; }
+            catch (ExternalException) { return null; }
+        }
+
+        // 在 UI 线程调用
+        public static async Task<string> GrabAsync()
+        {
+            // 等用户松开热键（否则 Ctrl+C 会变成 Ctrl+Alt+C）
+            for (int i = 0; i < 75 && AnyModifierDown(); i++) await Task.Delay(20);
+            if (AnyModifierDown())
+            {
+                // 还按着就强制抬起，避免组合键串味
+                foreach (byte vk in new byte[] { 0x12, 0x10, 0x5B, 0x5C })
+                    if (Down(vk)) keybd_event(vk, 0, KEYUP, UIntPtr.Zero);
+            }
+
+            IDataObject saved = Backup();
+            try { Clipboard.Clear(); } catch { }
+
+            keybd_event(0x11, 0, 0, UIntPtr.Zero);          // Ctrl down
+            keybd_event(0x43, 0, 0, UIntPtr.Zero);          // C down
+            keybd_event(0x43, 0, KEYUP, UIntPtr.Zero);      // C up
+            keybd_event(0x11, 0, KEYUP, UIntPtr.Zero);      // Ctrl up
+
+            string text = null;
+            for (int i = 0; i < 40; i++)                    // 最多等约 800ms
+            {
+                await Task.Delay(20);
+                text = TryGetText();
+                if (!string.IsNullOrEmpty(text)) break;
+            }
+            await Task.Delay(30);
+            Restore(saved);
+            return text;
+        }
+    }
+
+
+    // ---------------------------------------------------------------- 翻译引擎
+    class Job
+    {
+        public Action<string> OnDelta;
+        public Action<string> OnError;
+        public Action OnDone;
+        public Func<bool> Cancelled;
+    }
+
+    static class Translator
+    {
+        static bool IsCjk(char ch)
+        {
+            return (ch >= '一' && ch <= '鿿') || (ch >= '㐀' && ch <= '䶿') || (ch >= '豈' && ch <= '﫿');
+        }
+
+        // true = 译成英文；false = 译成中文
+        public static bool ToEnglish(string s)
+        {
+            int cjk = 0, latin = 0;
+            foreach (char ch in s)
+            {
+                if (IsCjk(ch)) cjk++;
+                else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) latin++;
+            }
+            if (cjk == 0) return false;
+            return cjk * 3 >= latin;
+        }
+
+        public static bool IsSingleWord(string s)
+        {
+            string t = s.Trim();
+            if (t.Length == 0 || t.Length > 40) return false;
+            foreach (char ch in t)
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '\'')) return false;
+            return true;
+        }
+
+        public static void Run(Config cfg, string engine, string text, bool toEnglish, bool wordMode, Job job)
+        {
+            try
+            {
+                if (engine == "deepseek") DeepSeek(cfg, text, toEnglish, wordMode, job);
+                else Google(text, toEnglish, wordMode, job);
+            }
+            catch (WebException ex)
+            {
+                job.OnError(engine == "deepseek" ? DescribeDeepSeekError(ex) : DescribeGoogleError(ex));
+            }
+            catch (Exception ex)
+            {
+                job.OnError("出错了：" + ex.Message);
+            }
+        }
+
+        // ---------- 谷歌（免费网页接口，无需 Key）
+        static void Google(string text, bool toEnglish, bool wordMode, Job job)
+        {
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            string tl = toEnglish ? "en" : "zh-CN";
+            StringBuilder all = new StringBuilder();
+            List<string> chunks = Chunk(text, 1800);
+            for (int ci = 0; ci < chunks.Count; ci++)
+            {
+                if (job.Cancelled()) return;
+                string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" + tl +
+                             "&dt=t" + (wordMode ? "&dt=bd" : "") + "&dj=1&ie=UTF-8&oe=UTF-8&q=" + Uri.EscapeDataString(chunks[ci]);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 15000;
+                string body;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    body = sr.ReadToEnd();
+                if (body.TrimStart().StartsWith("<"))
+                    throw new Exception("谷歌暂时限制了访问（请求太频繁），过一会再试，或切换到 DeepSeek。");
+
+                Dictionary<string, object> o = js.DeserializeObject(body) as Dictionary<string, object>;
+                if (o == null) throw new Exception("谷歌返回了看不懂的内容。");
+                StringBuilder sb = new StringBuilder();
+                IList sentences = o.ContainsKey("sentences") ? o["sentences"] as IList : null;
+                if (sentences != null)
+                    foreach (object so in sentences)
+                    {
+                        Dictionary<string, object> s = so as Dictionary<string, object>;
+                        if (s != null && s.ContainsKey("trans")) sb.Append(s["trans"] as string);
+                    }
+
+                if (wordMode && o.ContainsKey("dict"))
+                {
+                    IList dict = o["dict"] as IList;
+                    if (dict != null && dict.Count > 0)
+                    {
+                        sb.Append("\n");
+                        int shown = 0;
+                        foreach (object eo in dict)
+                        {
+                            Dictionary<string, object> e = eo as Dictionary<string, object>;
+                            if (e == null || !e.ContainsKey("terms")) continue;
+                            IList terms = e["terms"] as IList;
+                            if (terms == null) continue;
+                            List<string> ts = new List<string>();
+                            foreach (object t in terms) { if (ts.Count >= 5) break; ts.Add(t as string); }
+                            string pos = e.ContainsKey("pos") ? e["pos"] as string : "";
+                            sb.Append("\n").Append(PosAbbr(pos)).Append(string.Join("；", ts.ToArray()));
+                            if (++shown >= 4) break;
+                        }
+                    }
+                }
+                if (ci > 0) all.Append("\n");
+                all.Append(sb.ToString());
+                job.OnDelta((ci > 0 ? "\n" : "") + sb.ToString());
+            }
+            job.OnDone();
+        }
+
+        static string PosAbbr(string pos)
+        {
+            switch ((pos ?? "").ToLowerInvariant())
+            {
+                case "noun": return "n. ";
+                case "verb": return "v. ";
+                case "adjective": return "adj. ";
+                case "adverb": return "adv. ";
+                case "preposition": return "prep. ";
+                case "pronoun": return "pron. ";
+                case "conjunction": return "conj. ";
+                case "interjection": return "int. ";
+                case "abbreviation": return "abbr. ";
+                case "": return "";
+                default: return pos + ". ";
+            }
+        }
+
+        // 按行切块，避免网址过长
+        static List<string> Chunk(string text, int max)
+        {
+            List<string> r = new List<string>();
+            StringBuilder cur = new StringBuilder();
+            foreach (string line in text.Replace("\r\n", "\n").Split('\n'))
+            {
+                string l = line;
+                while (l.Length > max) { if (cur.Length > 0) { r.Add(cur.ToString()); cur.Length = 0; } r.Add(l.Substring(0, max)); l = l.Substring(max); }
+                if (cur.Length + l.Length + 1 > max && cur.Length > 0) { r.Add(cur.ToString()); cur.Length = 0; }
+                if (cur.Length > 0) cur.Append('\n');
+                cur.Append(l);
+            }
+            if (cur.Length > 0) r.Add(cur.ToString());
+            return r;
+        }
+
+        static string DescribeGoogleError(WebException ex)
+        {
+            HttpWebResponse r = ex.Response as HttpWebResponse;
+            if (r != null && (int)r.StatusCode == 429) return "谷歌暂时限制了访问（请求太频繁），过一会再试，或切换到 DeepSeek。";
+            if (r != null) return "谷歌翻译返回错误 " + (int)r.StatusCode + "，可以先切换到 DeepSeek。";
+            return "连不上谷歌翻译。国内网络一般要开代理（并开启“系统代理”）才能用，或者切换到 DeepSeek。";
+        }
+
+        // ---------- DeepSeek（流式）
+        static string SystemPrompt(bool toEnglish, bool wordMode)
+        {
+            if (wordMode)
+                return "你是英汉词典。用户给出一个英文单词，请用简洁中文输出：第一行为音标（如有），之后每行一个“词性. 释义”，最多4行，最后给1个简短例句及中文翻译。不要输出其他内容。";
+            if (toEnglish)
+                return "You are a professional translator. Translate the user's text into natural, fluent English. Output only the translation, with no explanations, notes or quotation marks. Keep the original line breaks and formatting. Leave code, URLs and proper nouns as they are.";
+            return "你是专业翻译。把用户给出的文本翻译成自然、通顺的简体中文。只输出译文，不要解释、不要加引号或注释。保留原文的换行和格式，代码、网址和专有名词保持原样。";
+        }
+
+        static void DeepSeek(Config cfg, string text, bool toEnglish, bool wordMode, Job job)
+        {
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            js.MaxJsonLength = int.MaxValue;
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["model"] = cfg.Model;
+            body["stream"] = true;
+            body["temperature"] = 1.3;  // DeepSeek 文档对翻译场景建议 1.3
+            Dictionary<string, object> thinking = new Dictionary<string, object>();
+            thinking["type"] = "disabled";  // 翻译不需要思考模式，关掉更快更省
+            body["thinking"] = thinking;
+            body["messages"] = new object[] { Msg("system", SystemPrompt(toEnglish, wordMode)), Msg("user", text) };
+            byte[] payload = Encoding.UTF8.GetBytes(js.Serialize(body));
+
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(cfg.BaseUrl + "/chat/completions");
+            req.Method = "POST";
+            req.ContentType = "application/json";
+            req.Accept = "text/event-stream";
+            req.Headers["Authorization"] = "Bearer " + cfg.ApiKey;
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 60000;
+            req.ContentLength = payload.Length;
+            using (Stream rs = req.GetRequestStream()) rs.Write(payload, 0, payload.Length);
+
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (job.Cancelled()) return;
+                    if (!line.StartsWith("data:")) continue;
+                    string data = line.Substring(5).Trim();
+                    if (data == "[DONE]") break;
+                    string piece = ExtractDelta(js, data);
+                    if (!string.IsNullOrEmpty(piece)) job.OnDelta(piece);
+                }
+            }
+            job.OnDone();
+        }
+
+        static Dictionary<string, object> Msg(string role, string content)
+        {
+            Dictionary<string, object> m = new Dictionary<string, object>();
+            m["role"] = role; m["content"] = content;
+            return m;
+        }
+
+        static string ExtractDelta(JavaScriptSerializer js, string json)
+        {
+            try
+            {
+                Dictionary<string, object> o = js.DeserializeObject(json) as Dictionary<string, object>;
+                if (o == null || !o.ContainsKey("choices")) return null;
+                IList choices = o["choices"] as IList;
+                if (choices == null || choices.Count == 0) return null;
+                Dictionary<string, object> c0 = choices[0] as Dictionary<string, object>;
+                if (c0 == null || !c0.ContainsKey("delta")) return null;
+                Dictionary<string, object> delta = c0["delta"] as Dictionary<string, object>;
+                if (delta == null || !delta.ContainsKey("content")) return null;
+                return delta["content"] as string;
+            }
+            catch { return null; }
+        }
+
+        static string DescribeDeepSeekError(WebException ex)
+        {
+            HttpWebResponse r = ex.Response as HttpWebResponse;
+            if (r == null)
+            {
+                if (ex.Status == WebExceptionStatus.Timeout) return "连接 DeepSeek 超时，请检查网络。";
+                return "连不上 DeepSeek：" + ex.Message;
+            }
+            int code = (int)r.StatusCode;
+            string detail = "";
+            try { using (StreamReader sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8)) detail = sr.ReadToEnd(); } catch { }
+            if (detail.Length > 300) detail = detail.Substring(0, 300);
+            switch (code)
+            {
+                case 401: return "DeepSeek API Key 无效（401）。请在托盘菜单「编辑配置」里检查 api_key。";
+                case 402: return "DeepSeek 账户余额不足（402），请到 platform.deepseek.com 充值。";
+                case 429: return "DeepSeek 请求太频繁（429），稍等一下再试。";
+                default: return "DeepSeek 返回错误 " + code + "：" + detail;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 外观
+    class Theme
+    {
+        public Color Bg, Text, Sub, Border, Hover, Accent, AccentBg, AccentHover, Error, Warn;
+        public bool Dark;
+
+        public static Theme Current()
+        {
+            bool dark = false;
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                    if (k != null) { object v = k.GetValue("AppsUseLightTheme"); dark = v is int && (int)v == 0; }
+            }
+            catch { }
+            Theme t = new Theme();
+            t.Dark = dark;
+            if (dark)
+            {
+                t.Bg = Color.FromArgb(32, 33, 36); t.Text = Color.FromArgb(232, 234, 237); t.Sub = Color.FromArgb(154, 160, 166);
+                t.Border = Color.FromArgb(60, 64, 67); t.Hover = Color.FromArgb(48, 49, 52);
+                t.Accent = Color.FromArgb(138, 180, 248); t.AccentBg = Color.FromArgb(40, 52, 74); t.AccentHover = Color.FromArgb(160, 196, 252);
+                t.Error = Color.FromArgb(242, 139, 130); t.Warn = Color.FromArgb(253, 214, 99);
+            }
+            else
+            {
+                t.Bg = Color.White; t.Text = Color.FromArgb(31, 35, 40); t.Sub = Color.FromArgb(107, 114, 128);
+                t.Border = Color.FromArgb(226, 229, 234); t.Hover = Color.FromArgb(243, 244, 246);
+                t.Accent = Color.FromArgb(37, 99, 235); t.AccentBg = Color.FromArgb(234, 241, 255); t.AccentHover = Color.FromArgb(29, 78, 216);
+                t.Error = Color.FromArgb(200, 40, 40); t.Warn = Color.FromArgb(180, 100, 0);
+            }
+            return t;
+        }
+    }
+
+    static class Win
+    {
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+        [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+        [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+
+        // Win11：系统圆角 + 柔和边框；Win10 返回 false，由调用者用 Region 裁圆角
+        public static bool TryRoundCorners(IntPtr h, bool small, Color border)
+        {
+            try
+            {
+                int pref = small ? 3 : 2;
+                if (DwmSetWindowAttribute(h, 33, ref pref, 4) != 0) return false;
+                int c = border.R | (border.G << 8) | (border.B << 16);
+                DwmSetWindowAttribute(h, 34, ref c, 4);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static GraphicsPath RoundRect(RectangleF r, float rad)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        public static string ClassOf(IntPtr h)
+        {
+            StringBuilder sb = new StringBuilder(256);
+            GetClassName(h, sb, 256);
+            return sb.ToString();
+        }
+
+        public static bool IsOwnWindow(IntPtr h)
+        {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            return pid == (uint)Process.GetCurrentProcess().Id;
+        }
+
+        public static float Scale(Control c)
+        {
+            using (Graphics g = c.CreateGraphics()) return g.DpiX / 96f;
+        }
+    }
+
+    // 小圆角按钮（自绘）
+    class Pill : Control
+    {
+        public Theme Th;
+        public bool Active;
+        public bool Solid;
+        bool hover;
+
+        public Pill(string text, Theme th, Font font)
+        {
+            Text = text; Th = th; Font = font;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+            Cursor = Cursors.Hand;
+            BackColor = th.Bg;
+        }
+
+        public void FitWidth(float s)
+        {
+            Size t = TextRenderer.MeasureText(Text, Font);
+            Size = new Size(t.Width + (int)(14 * s), (int)(24 * s));
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Th.Bg);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color fill = Th.Bg, fg = Th.Sub;
+            if (Solid) { fill = hover ? Th.AccentHover : Th.Accent; fg = Th.Dark ? Color.FromArgb(32, 33, 36) : Color.White; }
+            else if (Active) { fill = Th.AccentBg; fg = Th.Accent; }
+            else if (hover) { fill = Th.Hover; fg = Th.Text; }
+            if (fill != Th.Bg)
+                using (GraphicsPath p = Win.RoundRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Height / 2f - 1))
+                using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, p);
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
+    // ---------------------------------------------------------------- 译文浮窗
+    class Popup : Form
+    {
+        readonly Theme th;
+        readonly float s;
+        readonly Label dir, note;
+        readonly TextBox box;
+        readonly Pill gBtn, dBtn, copyBtn, closeBtn;
+        readonly System.Windows.Forms.Timer clickWatch, fade;
+        readonly StringBuilder sb = new StringBuilder();
+        readonly string dirText;
+        bool dwmRounded, armed;
+        int jobWidth;
+        Point anchor;
+        public volatile bool IsGone;
+        public volatile int Generation;
+        public event Action<string> EngineRequested;
+
+        int P { get { return (int)(14 * s); } }
+        int HeaderH { get { return (int)(26 * s); } }
+
+        public Popup(Theme theme, int fontSize, string direction)
+        {
+            th = theme;
+            dirText = direction;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = th.Bg;
+            KeyPreview = true;
+            DoubleBuffered = true;
+            s = Win.Scale(this);
+
+            Font small = new Font("Microsoft YaHei UI", 9f);
+            dir = new Label();
+            dir.AutoSize = true;
+            dir.ForeColor = th.Sub;
+            dir.BackColor = th.Bg;
+            dir.Font = small;
+            dir.Text = direction;
+
+            gBtn = new Pill("谷歌", th, small);
+            dBtn = new Pill("DeepSeek", th, small);
+            copyBtn = new Pill("复制", th, small);
+            closeBtn = new Pill("✕", th, small);
+            foreach (Pill p in new Pill[] { gBtn, dBtn, copyBtn, closeBtn }) p.FitWidth(s);
+            closeBtn.Width = closeBtn.Height;
+            copyBtn.Visible = false;
+            gBtn.Click += delegate { if (EngineRequested != null && !gBtn.Active) EngineRequested("google"); };
+            dBtn.Click += delegate { if (EngineRequested != null && !dBtn.Active) EngineRequested("deepseek"); };
+            copyBtn.Click += delegate { CopyResult(); };
+            closeBtn.Click += delegate { Close(); };
+
+            box = new TextBox();
+            box.Multiline = true;
+            box.ReadOnly = true;
+            box.BorderStyle = BorderStyle.None;
+            box.BackColor = th.Bg;
+            box.ForeColor = th.Text;
+            box.Font = new Font("Microsoft YaHei UI", fontSize);
+            box.WordWrap = true;
+            box.TabStop = false;
+
+            note = new Label();
+            note.AutoSize = false;
+            note.ForeColor = th.Warn;
+            note.BackColor = th.Bg;
+            note.Font = small;
+            note.Visible = false;
+
+            Controls.AddRange(new Control[] { dir, gBtn, dBtn, copyBtn, closeBtn, box, note });
+
+            KeyDown += delegate(object o, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) Close();
+                else if (e.Control && e.KeyCode == Keys.C && box.SelectionLength == 0) CopyResult();
+            };
+            Deactivate += delegate { if (armed) Close(); };
+
+            clickWatch = new System.Windows.Forms.Timer();
+            clickWatch.Interval = 80;
+            clickWatch.Tick += delegate
+            {
+                if (armed && Control.MouseButtons != MouseButtons.None && !Bounds.Contains(Cursor.Position)) Close();
+            };
+
+            fade = new System.Windows.Forms.Timer();
+            fade.Interval = 15;
+            fade.Tick += delegate
+            {
+                double o = Opacity + 0.2;
+                if (o >= 1) { Opacity = 1; fade.Stop(); } else Opacity = o;
+            };
+
+            SetBody("", false);
+        }
+
+        // ---- 公开接口
+        public void ShowAt(Point p)
+        {
+            anchor = p;
+            Opacity = 0;
+            Relayout();
+            Show();
+            Win.SetForegroundWindow(Handle);
+            Activate();
+            fade.Start();
+            clickWatch.Start();
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 300;
+            t.Tick += delegate { t.Stop(); t.Dispose(); armed = true; };
+            t.Start();
+        }
+
+        public int BeginJob(string engine)
+        {
+            Generation++;
+            gBtn.Active = engine != "deepseek";
+            dBtn.Active = engine == "deepseek";
+            gBtn.Invalidate(); dBtn.Invalidate();
+            sb.Length = 0;
+            jobWidth = 0;
+            copyBtn.Visible = false;
+            dir.Text = dirText + " · 翻译中…";
+            box.ForeColor = th.Text;
+            SetNote(null);
+            SetBody("", false);
+            return Generation;
+        }
+
+        public void Append(int gen, string piece)
+        {
+            if (IsGone || gen != Generation) return;
+            sb.Append(piece);
+            SetBody(sb.ToString(), false);
+        }
+
+        public void Finish(int gen)
+        {
+            if (IsGone || gen != Generation) return;
+            dir.Text = dirText;
+            if (sb.Length == 0) { SetBody("（没有返回译文）", false); return; }
+            copyBtn.Text = "复制";
+            copyBtn.Visible = true;
+            SetBody(sb.ToString().Trim(), true);
+        }
+
+        public void Fail(int gen, string msg, bool warnOnly)
+        {
+            if (IsGone || gen != Generation) return;
+            dir.Text = dirText;
+            box.ForeColor = warnOnly ? th.Warn : th.Error;
+            SetBody(msg, true);
+        }
+
+        public void SetNote(string msg)
+        {
+            note.Text = msg ?? "";
+            note.Visible = !string.IsNullOrEmpty(msg);
+            Relayout();
+        }
+
+        // ---- 布局
+        void SetBody(string text, bool final)
+        {
+            string t = text.Replace("\r\n", "\n").Replace("\n", "\r\n");
+            box.Text = t.Length == 0 ? "" : t;
+            if (final) box.Select(0, 0);
+            Relayout();
+        }
+
+        void Relayout()
+        {
+            int p = P;
+            const TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPadding;
+            string t = box.Text.Length == 0 ? "…" : box.Text;
+
+            int minW = (int)(330 * s), maxW = (int)(480 * s);
+            int natural = TextRenderer.MeasureText(t, box.Font).Width;
+            int W = Math.Max(minW, Math.Min(maxW, natural + 2 * p + (int)(12 * s)));
+            if (W < jobWidth) W = jobWidth;
+            jobWidth = W;
+
+            int textW = W - 2 * p;
+            int textH = TextRenderer.MeasureText(t, box.Font, new Size(textW - (int)(6 * s), int.MaxValue), flags).Height + (int)(4 * s);
+            int maxH = (int)(360 * s);
+            box.ScrollBars = textH > maxH ? ScrollBars.Vertical : ScrollBars.None;
+            textH = Math.Min(textH, maxH);
+
+            // 顶栏
+            int y0 = p - (int)(4 * s);
+            closeBtn.Location = new Point(W - p - closeBtn.Width + (int)(6 * s), y0);
+            int x = closeBtn.Left - (int)(2 * s);
+            if (copyBtn.Visible) { copyBtn.Location = new Point(x - copyBtn.Width, y0); x = copyBtn.Left - (int)(8 * s); }
+            dBtn.Location = new Point(x - dBtn.Width, y0);
+            gBtn.Location = new Point(dBtn.Left - gBtn.Width - (int)(2 * s), y0);
+            dir.Location = new Point(p - (int)(2 * s), y0 + (gBtn.Height - dir.PreferredHeight) / 2);
+
+            int y = y0 + HeaderH + (int)(8 * s);
+            box.Bounds = new Rectangle(p, y, textW, textH);
+            y += textH;
+            if (note.Visible)
+            {
+                int nh = TextRenderer.MeasureText(note.Text, note.Font, new Size(textW, int.MaxValue), flags).Height;
+                note.Bounds = new Rectangle(p, y + (int)(6 * s), textW, nh + 2);
+                y = note.Bottom;
+            }
+            Size = new Size(W, y + p);
+            if (!dwmRounded && IsHandleCreated) ApplyRegion();
+            Reposition();
+            Invalidate();
+        }
+
+        void Reposition()
+        {
+            Rectangle wa = Screen.FromPoint(anchor).WorkingArea;
+            int x = anchor.X + (int)(4 * s), y = anchor.Y + (int)(18 * s);
+            if (x + Width > wa.Right) x = wa.Right - Width - 8;
+            if (y + Height > wa.Bottom) y = anchor.Y - Height - (int)(12 * s);
+            if (x < wa.Left) x = wa.Left + 8;
+            if (y < wa.Top) y = wa.Top + 8;
+            Location = new Point(x, y);
+        }
+
+        void ApplyRegion()
+        {
+            using (GraphicsPath gp = Win.RoundRect(new RectangleF(0, 0, Width, Height), 8 * s))
+                Region = new Region(gp);
+        }
+
+        void CopyResult()
+        {
+            string t = box.Text;
+            if (string.IsNullOrEmpty(t)) return;
+            try { Clipboard.SetText(t); copyBtn.Text = "已复制 ✓"; }
+            catch { copyBtn.Text = "复制失败"; }
+            copyBtn.FitWidth(s);
+            Relayout();
+        }
+
+        // ---- 绘制与窗口样式
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            dwmRounded = Win.TryRoundCorners(Handle, false, th.Border);
+            if (!dwmRounded) ApplyRegion();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (!dwmRounded)
+                using (GraphicsPath gp = Win.RoundRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 8 * s))
+                using (Pen pen = new Pen(th.Border)) g.DrawPath(pen, gp);
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x80;        // WS_EX_TOOLWINDOW
+                cp.ClassStyle |= 0x20000;  // CS_DROPSHADOW
+                return cp;
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            IsGone = true;
+            clickWatch.Stop(); clickWatch.Dispose();
+            fade.Stop(); fade.Dispose();
+            base.OnFormClosed(e);
+        }
+    }
+
+    // ---------------------------------------------------------------- 选中后出现的“译”按钮
+    class FloatButton : Form
+    {
+        readonly Theme th;
+        readonly float s;
+        readonly System.Windows.Forms.Timer life;
+        bool hover, dwmRounded;
+        public event EventHandler Pressed;
+
+        public FloatButton()
+        {
+            th = Theme.Current();
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            DoubleBuffered = true;
+            s = Win.Scale(this);
+            Size = new Size((int)(30 * s), (int)(30 * s));
+            BackColor = th.Accent;
+            Cursor = Cursors.Hand;
+
+            life = new System.Windows.Forms.Timer();
+            life.Tick += delegate { HideNow(); };
+            MouseEnter += delegate { hover = true; life.Stop(); Invalidate(); };
+            MouseLeave += delegate { hover = false; RestartLife(1500); Invalidate(); };
+            MouseUp += delegate(object o, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                HideNow();
+                if (Pressed != null) Pressed(this, EventArgs.Empty);
+            };
+        }
+
+        void RestartLife(int ms) { life.Stop(); life.Interval = ms; life.Start(); }
+
+        public void ShowNear(Point p)
+        {
+            Theme now = Theme.Current();
+            th.Accent = now.Accent; th.AccentHover = now.AccentHover; th.Dark = now.Dark;
+            Rectangle wa = Screen.FromPoint(p).WorkingArea;
+            int x = p.X + (int)(10 * s), y = p.Y + (int)(12 * s);
+            if (x + Width > wa.Right) x = p.X - Width - (int)(10 * s);
+            if (y + Height > wa.Bottom) y = p.Y - Height - (int)(12 * s);
+            Location = new Point(x, y);
+            if (!Visible) Show();
+            // 置顶但不抢焦点：保证原软件里的选区不丢
+            Win.SetWindowPos(Handle, new IntPtr(-1), x, y, Width, Height, 0x0010 /*NOACTIVATE*/ | 0x0040 /*SHOWWINDOW*/);
+            Invalidate();
+            RestartLife(3500);
+        }
+
+        public void HideNow() { life.Stop(); hover = false; if (Visible) Hide(); }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 | 0x80 | 0x8;   // NOACTIVATE | TOOLWINDOW | TOPMOST
+                cp.ClassStyle |= 0x20000;                // 阴影
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x21) { m.Result = (IntPtr)3; return; }  // WM_MOUSEACTIVATE -> MA_NOACTIVATE
+            base.WndProc(ref m);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            dwmRounded = Win.TryRoundCorners(Handle, false, th.Accent);
+            if (!dwmRounded)
+                using (GraphicsPath gp = Win.RoundRect(new RectangleF(0, 0, Width, Height), 8 * s)) Region = new Region(gp);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(hover ? th.AccentHover : th.Accent);
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            Color fg = th.Dark ? Color.FromArgb(32, 33, 36) : Color.White;
+            using (Font f = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold))
+                TextRenderer.DrawText(g, "译", f, ClientRectangle, fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
+    // ---------------------------------------------------------------- 全局鼠标监听：判断“刚选中了文字”
+    class SelectionWatcher : IDisposable
+    {
+        delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint tid);
+        [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+
+        readonly HookProc proc;   // 保持引用，防止被回收
+        readonly Control invoker;
+        IntPtr hook;
+        Point downPt, lastUpPt;
+        int lastUpTick;
+        bool downOk;
+
+        public event Action<Point> MouseDown;
+        public event Action<Point> SelectionLikely;
+
+        public SelectionWatcher(Control uiInvoker)
+        {
+            invoker = uiInvoker;
+            proc = Callback;
+            hook = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, proc, GetModuleHandle(null), 0);
+        }
+
+        public bool Ok { get { return hook != IntPtr.Zero; } }
+
+        IntPtr Callback(int code, IntPtr w, IntPtr l)
+        {
+            if (code >= 0)
+            {
+                int msg = w.ToInt32();
+                if (msg == 0x201 || msg == 0x202)
+                {
+                    Point pt = new Point(Marshal.ReadInt32(l, 0), Marshal.ReadInt32(l, 4));
+                    int flags = Marshal.ReadInt32(l, 12);
+                    if ((flags & 1) == 0)  // 忽略程序模拟的点击
+                    {
+                        int tick = Environment.TickCount;
+                        try
+                        {
+                            if (msg == 0x201) invoker.BeginInvoke((MethodInvoker)delegate { OnDown(pt); });
+                            else invoker.BeginInvoke((MethodInvoker)delegate { OnUp(pt, tick); });
+                        }
+                        catch { }
+                    }
+                }
+            }
+            return CallNextHookEx(hook, code, w, l);
+        }
+
+        void OnDown(Point pt)
+        {
+            downPt = pt;
+            downOk = IsTextishTarget(pt);
+            if (MouseDown != null) MouseDown(pt);
+        }
+
+        void OnUp(Point pt, int tick)
+        {
+            bool drag = Math.Abs(pt.X - downPt.X) + Math.Abs(pt.Y - downPt.Y) >= 8;
+            bool dbl = tick - lastUpTick <= (int)Win.GetDoubleClickTime() &&
+                       Math.Abs(pt.X - lastUpPt.X) <= 4 && Math.Abs(pt.Y - lastUpPt.Y) <= 4;
+            lastUpPt = pt; lastUpTick = tick;
+            if (downOk && (drag || dbl) && SelectionLikely != null) SelectionLikely(pt);
+        }
+
+        // 只在“普通内容区”里拖选时才出按钮：排除标题栏/边框、桌面、任务栏、资源管理器文件列表、本程序自己的窗口
+        static bool IsTextishTarget(Point pt)
+        {
+            IntPtr h = Win.WindowFromPoint(pt);
+            if (h == IntPtr.Zero || Win.IsOwnWindow(h)) return false;
+            IntPtr root = Win.GetAncestor(h, 2);
+            string rc = Win.ClassOf(root);
+            if (rc == "Progman" || rc == "WorkerW" || rc == "Shell_TrayWnd" || rc == "Shell_SecondaryTrayWnd" ||
+                rc == "CabinetWClass" || rc == "TopLevelWindowForOverflowXamlIsland" || rc == "NotifyIconOverflowWindow")
+                return false;
+            IntPtr res;
+            IntPtr lp = new IntPtr(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF));
+            if (Win.SendMessageTimeout(h, 0x84 /*WM_NCHITTEST*/, IntPtr.Zero, lp, 0x0002 /*ABORTIFHUNG*/, 60, out res) == IntPtr.Zero)
+                return true;  // 对方没响应，不拦
+            long hit = res.ToInt64();
+            return hit == 1 /*HTCLIENT*/;
+        }
+
+        public void Dispose()
+        {
+            if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+        }
+    }
+
+    // ---------------------------------------------------------------- 托盘主程序
+    class TrayApp : ApplicationContext
+    {
+        readonly NotifyIcon tray;
+        readonly HotkeyWindow hotkey;
+        readonly ToolStripMenuItem autoStartItem, engGoogle, engDeep, selBtnItem;
+        readonly FloatButton floatBtn;
+        readonly SelectionWatcher watcher;
+        readonly Control invoker;
+        Config cfg;
+        Popup current;
+        bool busy;
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunName = "HuaciTranslator";
+
+        public TrayApp()
+        {
+            Config.EnsureFile();
+            cfg = Config.Load();
+
+            invoker = new Control();
+            invoker.CreateControl();
+
+            ContextMenuStrip menu = new ContextMenuStrip();
+            ToolStripMenuItem engine = new ToolStripMenuItem("翻译引擎");
+            engGoogle = new ToolStripMenuItem("谷歌翻译（免费）");
+            engDeep = new ToolStripMenuItem("DeepSeek（需要 API Key）");
+            engGoogle.Click += delegate { SetEngine("google"); };
+            engDeep.Click += delegate { SetEngine("deepseek"); };
+            engine.DropDownItems.Add(engGoogle);
+            engine.DropDownItems.Add(engDeep);
+            menu.Items.Add(engine);
+            selBtnItem = new ToolStripMenuItem("选中文字后显示“译”按钮");
+            selBtnItem.Click += delegate
+            {
+                cfg.SelectionButton = !cfg.SelectionButton;
+                Config.Set("selection_button", cfg.SelectionButton ? "1" : "0");
+                if (!cfg.SelectionButton) floatBtn.HideNow();
+                SyncMenu();
+            };
+            menu.Items.Add(selBtnItem);
+            menu.Items.Add("翻译剪贴板里的文字", null, delegate { TranslateClipboard(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("编辑配置（API Key、热键）", null, delegate { OpenConfig(); });
+            menu.Items.Add("重新加载配置", null, delegate { Reload(true); });
+            autoStartItem = new ToolStripMenuItem("开机自动启动");
+            autoStartItem.Click += delegate { ToggleAutoStart(); };
+            menu.Items.Add(autoStartItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出", null, delegate { ExitThread(); });
+
+            tray = new NotifyIcon();
+            tray.Icon = MakeIcon();
+            tray.ContextMenuStrip = menu;
+            tray.Visible = true;
+            tray.DoubleClick += delegate { OpenConfig(); };
+
+            hotkey = new HotkeyWindow();
+            hotkey.Pressed += OnHotkey;
+
+            floatBtn = new FloatButton();
+            floatBtn.Pressed += OnFloatPressed;
+
+            watcher = new SelectionWatcher(invoker);
+            watcher.MouseDown += delegate(Point p)
+            {
+                if (floatBtn.Visible && !floatBtn.Bounds.Contains(p)) floatBtn.HideNow();
+            };
+            watcher.SelectionLikely += delegate(Point p)
+            {
+                if (!cfg.SelectionButton || busy) return;
+                if (current != null && !current.IsGone && current.Bounds.Contains(p)) return;
+                floatBtn.ShowNear(p);
+            };
+
+            Reload(false);
+        }
+
+        void SyncMenu()
+        {
+            engGoogle.Checked = cfg.Engine != "deepseek";
+            engDeep.Checked = cfg.Engine == "deepseek";
+            selBtnItem.Checked = cfg.SelectionButton;
+            autoStartItem.Checked = IsAutoStart();
+            string t = "划词翻译 · " + (cfg.Engine == "deepseek" ? "DeepSeek" : "谷歌");
+            if (cfg.Hotkey.Length > 0) t += " · " + cfg.Hotkey;
+            tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+        }
+
+        void SetEngine(string e)
+        {
+            cfg.Engine = e;
+            Config.Set("engine", e);
+            SyncMenu();
+            if (e == "deepseek" && !cfg.HasKey)
+                tray.ShowBalloonTip(5000, "划词翻译", "DeepSeek 需要先填 API Key：双击托盘图标打开配置文件填写。", ToolTipIcon.Info);
+        }
+
+        void Reload(bool announce)
+        {
+            cfg = Config.Load();
+            string err = null;
+            if (cfg.Hotkey.Length > 0) err = hotkey.Register(cfg.Hotkey); else hotkey.Unregister();
+            SyncMenu();
+            string how = cfg.SelectionButton ? "选中文字后点旁边的“译”按钮" : "选中文字后按热键";
+            if (cfg.SelectionButton && cfg.Hotkey.Length > 0) how += "，或按 " + cfg.Hotkey;
+            if (err != null)
+                tray.ShowBalloonTip(5000, "划词翻译", err, ToolTipIcon.Warning);
+            else if (!watcher.Ok && cfg.SelectionButton)
+                tray.ShowBalloonTip(5000, "划词翻译", "“译”按钮功能启动失败，请先用热键翻译。", ToolTipIcon.Warning);
+            else if (announce)
+                tray.ShowBalloonTip(3000, "划词翻译", "配置已加载。" + how + "。", ToolTipIcon.Info);
+            else
+                tray.ShowBalloonTip(3000, "划词翻译 已启动", how + "即可翻译。", ToolTipIcon.None);
+        }
+
+        async void OnHotkey(object sender, EventArgs e)
+        {
+            if (busy) return;
+            busy = true;
+            floatBtn.HideNow();
+            try
+            {
+                Point at = Cursor.Position;
+                string text = await SelectionGrabber.GrabAsync();
+                Start(text, at);
+            }
+            finally { busy = false; }
+        }
+
+        async void OnFloatPressed(object sender, EventArgs e)
+        {
+            if (busy) return;
+            busy = true;
+            try
+            {
+                Point at = new Point(floatBtn.Left, floatBtn.Top);
+                string text = await SelectionGrabber.GrabAsync();
+                Start(text, at);
+            }
+            finally { busy = false; }
+        }
+
+        void TranslateClipboard()
+        {
+            string text = null;
+            try { if (Clipboard.ContainsText()) text = Clipboard.GetText(); } catch { }
+            Start(text, Cursor.Position);
+        }
+
+        void Start(string text, Point at)
+        {
+            cfg = Config.Load();
+            SyncMenu();
+            if (current != null && !current.IsGone) current.Close();
+
+            text = text == null ? "" : text.Trim();
+            bool toEn = Translator.ToEnglish(text);
+            bool wordMode = cfg.WordMode && !toEn && Translator.IsSingleWord(text);
+            string direction = toEn ? "中 → 英" : (wordMode ? "英 → 中 · 词典" : "英 → 中");
+            Popup p = new Popup(Theme.Current(), cfg.FontSize, direction);
+            current = p;
+
+            if (text.Length > cfg.MaxChars) text = text.Substring(0, cfg.MaxChars);
+            string src = text;
+            p.EngineRequested += delegate(string eng)
+            {
+                SetEngine(eng);
+                RunJob(p, src, eng, toEn, wordMode, false);
+            };
+            p.ShowAt(at);
+
+            if (text.Length == 0)
+            {
+                int g = p.BeginJob(cfg.Engine);
+                p.Fail(g, "没有取到选中的文字。少数软件不支持，可以先手动 Ctrl+C，再用托盘菜单「翻译剪贴板里的文字」。", true);
+                return;
+            }
+            RunJob(p, text, cfg.Engine, toEn, wordMode, true);
+        }
+
+        void RunJob(Popup p, string text, string engine, bool toEn, bool wordMode, bool allowFallback)
+        {
+            int gen = p.BeginJob(engine);
+            if (engine == "deepseek" && !cfg.HasKey)
+            {
+                p.Fail(gen, "DeepSeek 需要 API Key。右键托盘图标 →「编辑配置」填写；或者点上面的「谷歌」免费翻译。", true);
+                return;
+            }
+            Config c = cfg;
+            Job job = new Job();
+            job.Cancelled = delegate { return p.IsGone || p.Generation != gen; };
+            job.OnDelta = delegate(string piece) { Ui(p, delegate { p.Append(gen, piece); }); };
+            job.OnDone = delegate { Ui(p, delegate { p.Finish(gen); }); };
+            job.OnError = delegate(string err)
+            {
+                Ui(p, delegate
+                {
+                    if (engine == "google" && allowFallback && c.Fallback && c.HasKey && p.Generation == gen)
+                    {
+                        RunJob(p, text, "deepseek", toEn, wordMode, false);
+                        p.SetNote("谷歌暂时用不了，这次已自动改用 DeepSeek。");
+                    }
+                    else p.Fail(gen, err, false);
+                });
+            };
+            ThreadPool.QueueUserWorkItem(delegate { Translator.Run(c, engine, text, toEn, wordMode, job); });
+        }
+
+        static void Ui(Popup p, MethodInvoker a)
+        {
+            try { if (!p.IsGone && p.IsHandleCreated) p.BeginInvoke(a); } catch { }
+        }
+
+        void OpenConfig()
+        {
+            Config.EnsureFile();
+            try { Process.Start("notepad.exe", "\"" + Config.FilePath + "\""); } catch { }
+        }
+
+        bool IsAutoStart()
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey))
+                return k != null && k.GetValue(RunName) != null;
+        }
+
+        void ToggleAutoStart()
+        {
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+            {
+                if (IsAutoStart()) k.DeleteValue(RunName, false);
+                else k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+            }
+            SyncMenu();
+        }
+
+        static Icon MakeIcon()
+        {
+            Bitmap bmp = new Bitmap(32, 32);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                using (GraphicsPath gp = Win.RoundRect(new RectangleF(0, 0, 31, 31), 8))
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(37, 99, 235)))
+                    g.FillPath(bg, gp);
+                using (Font f = new Font("Microsoft YaHei", 18f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (StringFormat sf = new StringFormat())
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                    g.DrawString("译", f, Brushes.White, new RectangleF(0, 1, 32, 32), sf);
+                }
+            }
+            return Icon.FromHandle(bmp.GetHicon());
+        }
+
+        protected override void ExitThreadCore()
+        {
+            if (current != null && !current.IsGone) current.Close();
+            watcher.Dispose();
+            hotkey.Dispose();
+            floatBtn.Close();
+            tray.Visible = false;
+            tray.Dispose();
+            base.ExitThreadCore();
+        }
+    }
+}
