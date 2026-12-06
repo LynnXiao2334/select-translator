@@ -26,6 +26,16 @@ namespace HuaciTranslator
     static class Program
     {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+        [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int value);
+
+        // 按“每个显示器各自的缩放”工作：多屏缩放比例不同时，鼠标坐标和窗口坐标才是同一套（物理像素）
+        static void MakeDpiAware()
+        {
+            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4) /*PER_MONITOR_AWARE_V2*/)) return; } catch { }
+            try { if (SetProcessDpiAwareness(2 /*PER_MONITOR*/) == 0) return; } catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
 
         [STAThread]
         static void Main()
@@ -38,7 +48,7 @@ namespace HuaciTranslator
                     MessageBox.Show("划词翻译已经在运行了，请看右下角托盘图标。", "划词翻译");
                     return;
                 }
-                try { SetProcessDPIAware(); } catch { }
+                MakeDpiAware();
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -60,6 +70,10 @@ namespace HuaciTranslator
         public int MaxChars = 4000;
         public bool WordMode = true;
         public int FontSize = 11;
+        public bool LockPosition = false;       // 翻译框锁定在固定位置
+        public int LockX = int.MinValue, LockY = int.MinValue;  // 锁定位置（物理像素，虚拟桌面坐标）
+
+        public bool HasLockPoint { get { return LockX != int.MinValue && LockY != int.MinValue; } }
 
         public bool HasKey { get { return ApiKey.Length > 0; } }
 
@@ -94,6 +108,9 @@ namespace HuaciTranslator
                         case "max_chars": if (int.TryParse(v, out n) && n > 0) c.MaxChars = n; break;
                         case "word_mode": c.WordMode = Bool(v); break;
                         case "font_size": if (int.TryParse(v, out n) && n >= 8 && n <= 30) c.FontSize = n; break;
+                        case "lock_position": c.LockPosition = Bool(v); break;
+                        case "lock_x": if (int.TryParse(v, out n)) c.LockX = n; break;
+                        case "lock_y": if (int.TryParse(v, out n)) c.LockY = n; break;
                     }
                 }
             }
@@ -154,7 +171,10 @@ namespace HuaciTranslator
                 "word_mode = 1\r\n" +
                 "\r\n" +
                 "# 浮窗字号\r\n" +
-                "font_size = 11\r\n";
+                "font_size = 11\r\n" +
+                "\r\n" +
+                "# 翻译框锁定在固定位置（1 开，0 关）。一般不用手改：拖动翻译框后点框上的「锁定」即可\r\n" +
+                "lock_position = 0\r\n";
             File.WriteAllText(FilePath, tpl, new UTF8Encoding(true));
         }
     }
@@ -322,6 +342,7 @@ namespace HuaciTranslator
         public Action<string> OnDelta;
         public Action<string> OnError;
         public Action OnDone;
+        public Action<string> OnSource;   // 谷歌识别出的原文语言（如 ms、id、en）
         public Func<bool> Cancelled;
     }
 
@@ -345,6 +366,35 @@ namespace HuaciTranslator
             return cjk * 3 >= latin;
         }
 
+        // 马来语常用虚词/邮件常用词（英文里基本不会出现）
+        static readonly HashSet<string> MalayWords = new HashSet<string>(new string[] {
+            "yang","dan","untuk","dengan","ini","itu","tidak","adalah","ialah","kepada","dalam","akan","telah","sudah",
+            "boleh","saya","kami","kita","anda","mereka","pada","oleh","dari","daripada","atau","juga","bagi","sila",
+            "terima","kasih","encik","puan","tuan","murid","pelajar","sekolah","ibu","bapa","penjaga","mesyuarat","cuti",
+            "tarikh","masa","maklumat","makluman","sebarang","segala","semua","setiap","sahaja","sebagai","iaitu","bahawa",
+            "jika","kerana","tetapi","serta","belum","perlu","mohon","harap","pertanyaan","berikut","ke","di","ada","hari",
+            "minggu","bulan","tahun","kelas","guru","waktu","sebelum","selepas","antara","tersebut","diminta","dimaklumkan",
+            "hendaklah","adakah","bagaimana","kenapa","mengapa","apa","siapa","bila","mana","sini","sana","lagi",
+            "kerjasama","perhatian","sekian","pihak","jabatan","kementerian","pendidikan","peperiksaan","keputusan"
+        });
+
+        // 粗略判断是不是马来语：拉丁字母文本里马来语常用词占比够高
+        public static bool IsMalay(string s)
+        {
+            List<string> words = new List<string>();
+            StringBuilder w = new StringBuilder();
+            foreach (char ch in s + " ")
+            {
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) w.Append(char.ToLowerInvariant(ch));
+                else if (w.Length > 0) { words.Add(w.ToString()); w.Length = 0; }
+            }
+            if (words.Count == 0) return false;
+            int hits = 0;
+            foreach (string x in words) if (MalayWords.Contains(x)) hits++;
+            if (words.Count <= 2) return hits == words.Count;
+            return hits >= 2 && hits * 5 >= words.Count;
+        }
+
         public static bool IsSingleWord(string s)
         {
             string t = s.Trim();
@@ -354,12 +404,12 @@ namespace HuaciTranslator
             return true;
         }
 
-        public static void Run(Config cfg, string engine, string text, bool toEnglish, bool wordMode, Job job)
+        public static void Run(Config cfg, string engine, string text, bool toEnglish, bool malay, bool wordMode, Job job)
         {
             try
             {
-                if (engine == "deepseek") DeepSeek(cfg, text, toEnglish, wordMode, job);
-                else Google(text, toEnglish, wordMode, job);
+                if (engine == "deepseek") DeepSeek(cfg, text, toEnglish, malay, wordMode, job);
+                else Google(text, toEnglish, malay, wordMode, job);
             }
             catch (WebException ex)
             {
@@ -372,16 +422,17 @@ namespace HuaciTranslator
         }
 
         // ---------- 谷歌（免费网页接口，无需 Key）
-        static void Google(string text, bool toEnglish, bool wordMode, Job job)
+        static void Google(string text, bool toEnglish, bool malay, bool wordMode, Job job)
         {
             JavaScriptSerializer js = new JavaScriptSerializer();
             string tl = toEnglish ? "en" : "zh-CN";
+            string sl = malay ? "ms" : "auto";
             StringBuilder all = new StringBuilder();
             List<string> chunks = Chunk(text, 1800);
             for (int ci = 0; ci < chunks.Count; ci++)
             {
                 if (job.Cancelled()) return;
-                string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" + tl +
+                string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=" + sl + "&tl=" + tl +
                              "&dt=t" + (wordMode ? "&dt=bd" : "") + "&dj=1&ie=UTF-8&oe=UTF-8&q=" + Uri.EscapeDataString(chunks[ci]);
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
@@ -396,6 +447,7 @@ namespace HuaciTranslator
 
                 Dictionary<string, object> o = js.DeserializeObject(body) as Dictionary<string, object>;
                 if (o == null) throw new Exception("谷歌返回了看不懂的内容。");
+                if (ci == 0 && job.OnSource != null && o.ContainsKey("src")) job.OnSource(o["src"] as string);
                 StringBuilder sb = new StringBuilder();
                 IList sentences = o.ContainsKey("sentences") ? o["sentences"] as IList : null;
                 if (sentences != null)
@@ -477,16 +529,20 @@ namespace HuaciTranslator
         }
 
         // ---------- DeepSeek（流式）
-        static string SystemPrompt(bool toEnglish, bool wordMode)
+        static string SystemPrompt(bool toEnglish, bool malay, bool wordMode)
         {
+            if (wordMode && malay)
+                return "你是马来语-汉语词典。用户给出一个马来语单词，请用简洁中文输出：第一行为词根（如有前后缀变化），之后每行一个“词性. 释义”，最多4行，最后给1个简短例句及中文翻译。不要输出其他内容。";
             if (wordMode)
                 return "你是英汉词典。用户给出一个英文单词，请用简洁中文输出：第一行为音标（如有），之后每行一个“词性. 释义”，最多4行，最后给1个简短例句及中文翻译。不要输出其他内容。";
             if (toEnglish)
                 return "You are a professional translator. Translate the user's text into natural, fluent English. Output only the translation, with no explanations, notes or quotation marks. Keep the original line breaks and formatting. Leave code, URLs and proper nouns as they are.";
+            if (malay)
+                return "你是专业翻译。用户给出的是马来语文本（可能夹杂英文），请翻译成自然、通顺的简体中文。只输出译文，不要解释、不要加引号或注释。保留原文的换行和格式，代码、网址、人名、机构名等专有名词保持原样。";
             return "你是专业翻译。把用户给出的文本翻译成自然、通顺的简体中文。只输出译文，不要解释、不要加引号或注释。保留原文的换行和格式，代码、网址和专有名词保持原样。";
         }
 
-        static void DeepSeek(Config cfg, string text, bool toEnglish, bool wordMode, Job job)
+        static void DeepSeek(Config cfg, string text, bool toEnglish, bool malay, bool wordMode, Job job)
         {
             JavaScriptSerializer js = new JavaScriptSerializer();
             js.MaxJsonLength = int.MaxValue;
@@ -497,7 +553,7 @@ namespace HuaciTranslator
             Dictionary<string, object> thinking = new Dictionary<string, object>();
             thinking["type"] = "disabled";  // 翻译不需要思考模式，关掉更快更省
             body["thinking"] = thinking;
-            body["messages"] = new object[] { Msg("system", SystemPrompt(toEnglish, wordMode)), Msg("user", text) };
+            body["messages"] = new object[] { Msg("system", SystemPrompt(toEnglish, malay, wordMode)), Msg("user", text) };
             byte[] payload = Encoding.UTF8.GetBytes(js.Serialize(body));
 
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(cfg.BaseUrl + "/chat/completions");
@@ -619,6 +675,15 @@ namespace HuaciTranslator
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+        [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+        // 某个点是否在任意一块显示器的工作区内（外接屏拔掉后，原来的坐标就不在了）
+        public static bool OnAnyScreen(Point p)
+        {
+            foreach (Screen sc in Screen.AllScreens) if (sc.WorkingArea.Contains(p)) return true;
+            return false;
+        }
 
         // Win11：系统圆角 + 柔和边框；Win10 返回 false，由调用者用 Region 裁圆角
         public static bool TryRoundCorners(IntPtr h, bool small, Color border)
@@ -660,9 +725,26 @@ namespace HuaciTranslator
             return pid == (uint)Process.GetCurrentProcess().Id;
         }
 
-        public static float Scale(Control c)
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point p, uint flags);
+        [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr mon, int type, out uint dpiX, out uint dpiY);
+
+        // 某个点所在显示器的缩放比例（1.0 = 100%）
+        public static float ScaleAt(Point p)
         {
-            using (Graphics g = c.CreateGraphics()) return g.DpiX / 96f;
+            try
+            {
+                uint dx, dy;
+                IntPtr mon = MonitorFromPoint(p, 2 /*NEAREST*/);
+                if (GetDpiForMonitor(mon, 0 /*EFFECTIVE*/, out dx, out dy) == 0 && dx > 0) return dx / 96f;
+            }
+            catch { }
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f;
+        }
+
+        // 按像素建字体，字号跟随目标显示器的缩放，而不是主屏的缩放
+        public static Font UiFont(float points, float scale, FontStyle style)
+        {
+            return new Font("Microsoft YaHei UI", points * 96f / 72f * scale, style, GraphicsUnit.Pixel);
         }
     }
 
@@ -714,26 +796,34 @@ namespace HuaciTranslator
     class Popup : Form
     {
         readonly Theme th;
-        readonly float s;
+        float s;
+        readonly int fontSize;
         readonly Label dir, note;
         readonly TextBox box;
-        readonly Pill gBtn, dBtn, copyBtn, closeBtn;
+        readonly Pill gBtn, dBtn, copyBtn, closeBtn, lockBtn;
         readonly System.Windows.Forms.Timer clickWatch, fade;
         readonly StringBuilder sb = new StringBuilder();
-        readonly string dirText;
+        string dirText;
         bool dwmRounded, armed;
         int jobWidth;
         Point anchor;
+        bool fixedMode;      // true = 停在 fixedPos（用户拖过，或者锁定位置），不再跟着鼠标
+        Point fixedPos;
+        bool moving;         // 正在被拖动
+        bool locked;
         public volatile bool IsGone;
         public volatile int Generation;
         public event Action<string> EngineRequested;
+        public event Action<bool, Point> LockChanged;   // 点了锁定/解锁，或锁定状态下拖到了新位置
 
         int P { get { return (int)(14 * s); } }
         int HeaderH { get { return (int)(26 * s); } }
 
-        public Popup(Theme theme, int fontSize, string direction)
+        public Popup(Theme theme, int fontSize, string direction, Point at, bool isLocked)
         {
             th = theme;
+            this.fontSize = fontSize;
+            locked = isLocked;
             dirText = direction;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -742,10 +832,15 @@ namespace HuaciTranslator
             BackColor = th.Bg;
             KeyPreview = true;
             DoubleBuffered = true;
-            s = Win.Scale(this);
+            MaximizeBox = false;   // 防止双击可拖动区域时被最大化
+            MinimizeBox = false;
+            s = Win.ScaleAt(at);
 
-            Font small = new Font("Microsoft YaHei UI", 9f);
+            Font small = Win.UiFont(9f, s, FontStyle.Regular);
+            Font = small;
             dir = new Label();
+            dir.Cursor = Cursors.SizeAll;
+            dir.MouseDown += StartDrag;
             dir.AutoSize = true;
             dir.ForeColor = th.Sub;
             dir.BackColor = th.Bg;
@@ -756,8 +851,19 @@ namespace HuaciTranslator
             dBtn = new Pill("DeepSeek", th, small);
             copyBtn = new Pill("复制", th, small);
             closeBtn = new Pill("✕", th, small);
-            foreach (Pill p in new Pill[] { gBtn, dBtn, copyBtn, closeBtn }) p.FitWidth(s);
+            lockBtn = new Pill("锁定", th, small);
+            SyncLockBtn();
+            foreach (Pill p in new Pill[] { gBtn, dBtn, copyBtn, closeBtn, lockBtn }) p.FitWidth(s);
             closeBtn.Width = closeBtn.Height;
+            lockBtn.Click += delegate
+            {
+                locked = !locked;
+                SyncLockBtn();
+                lockBtn.FitWidth(s);
+                if (locked) { fixedMode = true; fixedPos = Location; }
+                Relayout();
+                if (LockChanged != null) LockChanged(locked, Location);
+            };
             copyBtn.Visible = false;
             gBtn.Click += delegate { if (EngineRequested != null && !gBtn.Active) EngineRequested("google"); };
             dBtn.Click += delegate { if (EngineRequested != null && !dBtn.Active) EngineRequested("deepseek"); };
@@ -770,7 +876,7 @@ namespace HuaciTranslator
             box.BorderStyle = BorderStyle.None;
             box.BackColor = th.Bg;
             box.ForeColor = th.Text;
-            box.Font = new Font("Microsoft YaHei UI", fontSize);
+            box.Font = Win.UiFont(fontSize, s, FontStyle.Regular);
             box.WordWrap = true;
             box.TabStop = false;
 
@@ -780,21 +886,23 @@ namespace HuaciTranslator
             note.BackColor = th.Bg;
             note.Font = small;
             note.Visible = false;
+            note.MouseDown += StartDrag;
 
-            Controls.AddRange(new Control[] { dir, gBtn, dBtn, copyBtn, closeBtn, box, note });
+            Controls.AddRange(new Control[] { dir, lockBtn, gBtn, dBtn, copyBtn, closeBtn, box, note });
 
             KeyDown += delegate(object o, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Escape) Close();
                 else if (e.Control && e.KeyCode == Keys.C && box.SelectionLength == 0) CopyResult();
             };
-            Deactivate += delegate { if (armed) Close(); };
+            // 锁定后翻译框常驻：点别处不关闭，只能点 ✕ 或按 Esc 关闭
+            Deactivate += delegate { if (armed && !locked) Close(); };
 
             clickWatch = new System.Windows.Forms.Timer();
             clickWatch.Interval = 80;
             clickWatch.Tick += delegate
             {
-                if (armed && Control.MouseButtons != MouseButtons.None && !Bounds.Contains(Cursor.Position)) Close();
+                if (armed && !moving && !locked && Control.MouseButtons != MouseButtons.None && !Bounds.Contains(Cursor.Position)) Close();
             };
 
             fade = new System.Windows.Forms.Timer();
@@ -812,11 +920,34 @@ namespace HuaciTranslator
         public void ShowAt(Point p)
         {
             anchor = p;
-            Opacity = 0;
+            ShowCore();
+        }
+
+        // 显示在固定位置（锁定位置），左上角对齐 topLeft
+        public void ShowFixed(Point topLeft)
+        {
+            anchor = topLeft;
+            fixedMode = true;
+            fixedPos = topLeft;
+            ShowCore();
+        }
+
+        bool noActivate;
+        protected override bool ShowWithoutActivation { get { return noActivate; } }
+
+        void ShowCore()
+        {
+            // 锁定时不抢焦点：划词后可以继续在原软件里操作
+            noActivate = locked && fixedMode;
+            // 锁定时直接显示，不做淡入，连续划词时翻译框不闪
+            Opacity = locked && fixedMode ? 1 : 0;
             Relayout();
             Show();
-            Win.SetForegroundWindow(Handle);
-            Activate();
+            if (!noActivate)
+            {
+                Win.SetForegroundWindow(Handle);
+                Activate();
+            }
             fade.Start();
             clickWatch.Start();
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
@@ -866,6 +997,101 @@ namespace HuaciTranslator
             SetBody(msg, true);
         }
 
+        public void SetDirection(string direction)
+        {
+            if (direction == dirText) return;
+            bool busy = dir.Text.EndsWith("翻译中…");
+            dirText = direction;
+            dir.Text = busy ? direction + " · 翻译中…" : direction;
+            Relayout();
+        }
+
+        // 托盘菜单里切换锁定时，同步正在显示的翻译框
+        public void SetLocked(bool on)
+        {
+            if (locked == on) return;
+            locked = on;
+            SyncLockBtn();
+            lockBtn.FitWidth(s);
+            if (locked) { fixedMode = true; fixedPos = Location; }
+            Relayout();
+        }
+
+        void SyncLockBtn()
+        {
+            lockBtn.Text = locked ? "已锁定" : "锁定";
+            lockBtn.Active = locked;
+            lockBtn.Invalidate();
+        }
+
+        // 在标签上按下鼠标也能拖动整个翻译框
+        void StartDrag(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            Win.ReleaseCapture();
+            Win.SendMessage(Handle, 0xA1 /*WM_NCLBUTTONDOWN*/, new IntPtr(2 /*HTCAPTION*/), IntPtr.Zero);
+        }
+
+        // 换到缩放比例不同的屏幕时，按新屏幕的缩放重建字体和尺寸
+        void ApplyScale(float ns)
+        {
+            if (Math.Abs(ns - s) < 0.01f) return;
+            s = ns;
+            Font oldSmall = dir.Font, oldBox = box.Font;
+            Font small = Win.UiFont(9f, s, FontStyle.Regular);
+            Font = small;
+            dir.Font = small; note.Font = small;
+            foreach (Pill p in new Pill[] { gBtn, dBtn, copyBtn, closeBtn, lockBtn }) { p.Font = small; p.FitWidth(s); }
+            closeBtn.Width = closeBtn.Height;
+            box.Font = Win.UiFont(fontSize, s, FontStyle.Regular);
+            jobWidth = 0;
+            if (oldSmall != null) oldSmall.Dispose();
+            if (oldBox != null) oldBox.Dispose();
+            Relayout();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            switch (m.Msg)
+            {
+                case 0x84: // WM_NCHITTEST：空白处当作标题栏，按住就能拖
+                    base.WndProc(ref m);
+                    if (m.Result.ToInt64() == 1 /*HTCLIENT*/) m.Result = new IntPtr(2 /*HTCAPTION*/);
+                    return;
+                case 0xA3: // WM_NCLBUTTONDBLCLK：不响应双击（避免最大化）
+                    m.Result = IntPtr.Zero;
+                    return;
+                case 0x231: // WM_ENTERSIZEMOVE
+                    moving = true;
+                    break;
+                case 0x232: // WM_EXITSIZEMOVE
+                    moving = false;
+                    fixedMode = true;
+                    fixedPos = Location;
+                    Relayout();   // 如果拖到了屏幕边缘外，收回到屏幕内
+                    fixedPos = Location;
+                    if (locked && LockChanged != null) LockChanged(true, Location);
+                    break;
+                case 0x02E0: // WM_DPICHANGED：拖到了缩放比例不同的屏幕
+                {
+                    int dpi = m.WParam.ToInt32() & 0xFFFF;
+                    Rectangle r = RectFromPtr(m.LParam);
+                    ApplyScale(dpi / 96f);
+                    Win.SetWindowPos(Handle, IntPtr.Zero, r.Left, r.Top, 0, 0, 0x0001 /*NOSIZE*/ | 0x0004 /*NOZORDER*/ | 0x0010 /*NOACTIVATE*/);
+                    if (!moving) { fixedPos = Location; }
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+            }
+            base.WndProc(ref m);
+        }
+
+        static Rectangle RectFromPtr(IntPtr p)
+        {
+            int l = Marshal.ReadInt32(p, 0), t = Marshal.ReadInt32(p, 4), r = Marshal.ReadInt32(p, 8), b = Marshal.ReadInt32(p, 12);
+            return Rectangle.FromLTRB(l, t, r, b);
+        }
+
         public void SetNote(string msg)
         {
             note.Text = msg ?? "";
@@ -891,6 +1117,10 @@ namespace HuaciTranslator
             int minW = (int)(330 * s), maxW = (int)(480 * s);
             int natural = TextRenderer.MeasureText(t, box.Font).Width;
             int W = Math.Max(minW, Math.Min(maxW, natural + 2 * p + (int)(12 * s)));
+            // 顶栏放得下：方向文字 + 各个按钮
+            int headerNeed = 2 * p + dir.PreferredWidth + lockBtn.Width + gBtn.Width + dBtn.Width + closeBtn.Width +
+                             (copyBtn.Visible ? copyBtn.Width + (int)(8 * s) : 0) + (int)(24 * s);
+            if (W < headerNeed) W = headerNeed;
             if (W < jobWidth) W = jobWidth;
             jobWidth = W;
 
@@ -907,6 +1137,7 @@ namespace HuaciTranslator
             if (copyBtn.Visible) { copyBtn.Location = new Point(x - copyBtn.Width, y0); x = copyBtn.Left - (int)(8 * s); }
             dBtn.Location = new Point(x - dBtn.Width, y0);
             gBtn.Location = new Point(dBtn.Left - gBtn.Width - (int)(2 * s), y0);
+            lockBtn.Location = new Point(gBtn.Left - lockBtn.Width - (int)(8 * s), y0);
             dir.Location = new Point(p - (int)(2 * s), y0 + (gBtn.Height - dir.PreferredHeight) / 2);
 
             int y = y0 + HeaderH + (int)(8 * s);
@@ -926,6 +1157,16 @@ namespace HuaciTranslator
 
         void Reposition()
         {
+            if (moving) return;   // 拖动中由系统决定位置
+            if (fixedMode)
+            {
+                // 停在固定位置；内容变长超出屏幕时往回收，但不改动记住的位置
+                Rectangle fa = Screen.FromRectangle(new Rectangle(fixedPos, Size)).WorkingArea;
+                int fx = Math.Max(fa.Left, Math.Min(fixedPos.X, fa.Right - Width));
+                int fy = Math.Max(fa.Top, Math.Min(fixedPos.Y, fa.Bottom - Height));
+                Location = new Point(fx, fy);
+                return;
+            }
             Rectangle wa = Screen.FromPoint(anchor).WorkingArea;
             int x = anchor.X + (int)(4 * s), y = anchor.Y + (int)(18 * s);
             if (x + Width > wa.Right) x = wa.Right - Width - 8;
@@ -993,7 +1234,7 @@ namespace HuaciTranslator
     class FloatButton : Form
     {
         readonly Theme th;
-        readonly float s;
+        float s;
         readonly System.Windows.Forms.Timer life;
         bool hover, dwmRounded;
         public event EventHandler Pressed;
@@ -1005,7 +1246,7 @@ namespace HuaciTranslator
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             DoubleBuffered = true;
-            s = Win.Scale(this);
+            s = Win.ScaleAt(Cursor.Position);
             Size = new Size((int)(30 * s), (int)(30 * s));
             BackColor = th.Accent;
             Cursor = Cursors.Hand;
@@ -1028,10 +1269,22 @@ namespace HuaciTranslator
         {
             Theme now = Theme.Current();
             th.Accent = now.Accent; th.AccentHover = now.AccentHover; th.Dark = now.Dark;
+            // 不同显示器缩放不同：按鼠标所在屏重新算按钮大小
+            float ns = Win.ScaleAt(p);
+            if (Math.Abs(ns - s) > 0.01f)
+            {
+                s = ns;
+                Size = new Size((int)(30 * s), (int)(30 * s));
+                if (!dwmRounded && IsHandleCreated)
+                    using (GraphicsPath gp = Win.RoundRect(new RectangleF(0, 0, Width, Height), 8 * s)) Region = new Region(gp);
+            }
+            // 始终限制在鼠标所在屏幕的工作区里，不会跑到相邻屏幕
             Rectangle wa = Screen.FromPoint(p).WorkingArea;
             int x = p.X + (int)(10 * s), y = p.Y + (int)(12 * s);
             if (x + Width > wa.Right) x = p.X - Width - (int)(10 * s);
             if (y + Height > wa.Bottom) y = p.Y - Height - (int)(12 * s);
+            x = Math.Max(wa.Left, Math.Min(x, wa.Right - Width));
+            y = Math.Max(wa.Top, Math.Min(y, wa.Bottom - Height));
             Location = new Point(x, y);
             if (!Visible) Show();
             // 置顶但不抢焦点：保证原软件里的选区不丢
@@ -1075,7 +1328,7 @@ namespace HuaciTranslator
             g.Clear(hover ? th.AccentHover : th.Accent);
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             Color fg = th.Dark ? Color.FromArgb(32, 33, 36) : Color.White;
-            using (Font f = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold))
+            using (Font f = Win.UiFont(11f, s, FontStyle.Bold))
                 TextRenderer.DrawText(g, "译", f, ClientRectangle, fg,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
@@ -1178,7 +1431,7 @@ namespace HuaciTranslator
     {
         readonly NotifyIcon tray;
         readonly HotkeyWindow hotkey;
-        readonly ToolStripMenuItem autoStartItem, engGoogle, engDeep, selBtnItem;
+        readonly ToolStripMenuItem autoStartItem, engGoogle, engDeep, selBtnItem, lockItem;
         readonly FloatButton floatBtn;
         readonly SelectionWatcher watcher;
         readonly Control invoker;
@@ -1214,6 +1467,22 @@ namespace HuaciTranslator
                 SyncMenu();
             };
             menu.Items.Add(selBtnItem);
+            lockItem = new ToolStripMenuItem("翻译框锁定在固定位置");
+            lockItem.Click += delegate
+            {
+                if (!cfg.LockPosition && !cfg.HasLockPoint)
+                {
+                    tray.ShowBalloonTip(5000, "划词翻译", "先把翻译框拖到想要的位置，再点框上的「锁定」。", ToolTipIcon.Info);
+                    return;
+                }
+                SetLock(!cfg.LockPosition, null);
+                if (current != null && !current.IsGone)
+                {
+                    if (cfg.LockPosition) { cfg.LockX = current.Left; cfg.LockY = current.Top; SetLock(true, current.Location); }
+                    current.SetLocked(cfg.LockPosition);
+                }
+            };
+            menu.Items.Add(lockItem);
             menu.Items.Add("翻译剪贴板里的文字", null, delegate { TranslateClipboard(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("编辑配置（API Key、热键）", null, delegate { OpenConfig(); });
@@ -1243,8 +1512,10 @@ namespace HuaciTranslator
             };
             watcher.SelectionLikely += delegate(Point p)
             {
-                if (!cfg.SelectionButton || busy) return;
+                if (busy) return;
                 if (current != null && !current.IsGone && current.Bounds.Contains(p)) return;
+                if (cfg.LockPosition) { AutoTranslate(); return; }   // 锁定时：划词直接翻译，不用再点“译”
+                if (!cfg.SelectionButton) return;
                 floatBtn.ShowNear(p);
             };
 
@@ -1256,10 +1527,24 @@ namespace HuaciTranslator
             engGoogle.Checked = cfg.Engine != "deepseek";
             engDeep.Checked = cfg.Engine == "deepseek";
             selBtnItem.Checked = cfg.SelectionButton;
+            lockItem.Checked = cfg.LockPosition;
             autoStartItem.Checked = IsAutoStart();
             string t = "划词翻译 · " + (cfg.Engine == "deepseek" ? "DeepSeek" : "谷歌");
             if (cfg.Hotkey.Length > 0) t += " · " + cfg.Hotkey;
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+        }
+
+        void SetLock(bool on, Point? at)
+        {
+            cfg.LockPosition = on;
+            Config.Set("lock_position", on ? "1" : "0");
+            if (at.HasValue)
+            {
+                cfg.LockX = at.Value.X; cfg.LockY = at.Value.Y;
+                Config.Set("lock_x", cfg.LockX.ToString());
+                Config.Set("lock_y", cfg.LockY.ToString());
+            }
+            SyncMenu();
         }
 
         void SetEngine(string e)
@@ -1303,6 +1588,28 @@ namespace HuaciTranslator
             finally { busy = false; }
         }
 
+        string lastAutoText;
+
+        // 锁定状态下划词即译：直接取选中文字，显示在锁定位置
+        async void AutoTranslate()
+        {
+            if (busy) return;
+            busy = true;
+            floatBtn.HideNow();
+            try
+            {
+                await Task.Delay(60);   // 等目标软件把选区更新完
+                string text = await SelectionGrabber.GrabAsync();
+                text = text == null ? "" : text.Trim();
+                if (text.Length == 0) return;   // 没选中东西（比如只是拖了一下），什么都不做
+                bool showing = current != null && !current.IsGone;
+                if (showing && text == lastAutoText) return;   // 同一段文字不重复翻译
+                lastAutoText = text;
+                Start(text, Cursor.Position);
+            }
+            finally { busy = false; }
+        }
+
         async void OnFloatPressed(object sender, EventArgs e)
         {
             if (busy) return;
@@ -1327,23 +1634,29 @@ namespace HuaciTranslator
         {
             cfg = Config.Load();
             SyncMenu();
-            if (current != null && !current.IsGone) current.Close();
+            Popup old = current;
 
             text = text == null ? "" : text.Trim();
             bool toEn = Translator.ToEnglish(text);
+            bool malay = !toEn && Translator.IsMalay(text);
             bool wordMode = cfg.WordMode && !toEn && Translator.IsSingleWord(text);
-            string direction = toEn ? "中 → 英" : (wordMode ? "英 → 中 · 词典" : "英 → 中");
-            Popup p = new Popup(Theme.Current(), cfg.FontSize, direction);
+            string direction = toEn ? "中 → 英" : DirectionLabel(malay ? "ms" : "en", wordMode);
+            // 锁定位置所在的屏幕还在（外接屏可能被拔掉了），就显示在锁定位置，否则照常显示在鼠标旁
+            bool useLock = cfg.LockPosition && cfg.HasLockPoint && Win.OnAnyScreen(new Point(cfg.LockX + 8, cfg.LockY + 8));
+            Point lockPt = new Point(cfg.LockX, cfg.LockY);
+            Popup p = new Popup(Theme.Current(), cfg.FontSize, direction, useLock ? new Point(lockPt.X + 8, lockPt.Y + 8) : at, cfg.LockPosition);
             current = p;
+            p.LockChanged += delegate(bool on, Point where) { SetLock(on, where); };
 
             if (text.Length > cfg.MaxChars) text = text.Substring(0, cfg.MaxChars);
             string src = text;
             p.EngineRequested += delegate(string eng)
             {
                 SetEngine(eng);
-                RunJob(p, src, eng, toEn, wordMode, false);
+                RunJob(p, src, eng, toEn, malay, wordMode, false);
             };
-            p.ShowAt(at);
+            if (useLock) p.ShowFixed(lockPt); else p.ShowAt(at);
+            if (old != null && !old.IsGone) old.Close();   // 新框显示后再关旧框
 
             if (text.Length == 0)
             {
@@ -1351,10 +1664,16 @@ namespace HuaciTranslator
                 p.Fail(g, "没有取到选中的文字。少数软件不支持，可以先手动 Ctrl+C，再用托盘菜单「翻译剪贴板里的文字」。", true);
                 return;
             }
-            RunJob(p, text, cfg.Engine, toEn, wordMode, true);
+            RunJob(p, text, cfg.Engine, toEn, malay, wordMode, true);
         }
 
-        void RunJob(Popup p, string text, string engine, bool toEn, bool wordMode, bool allowFallback)
+        static string DirectionLabel(string srcLang, bool wordMode)
+        {
+            string from = srcLang == "ms" ? "马来" : srcLang == "id" ? "印尼" : "英";
+            return from + " → 中" + (wordMode ? " · 词典" : "");
+        }
+
+        void RunJob(Popup p, string text, string engine, bool toEn, bool malay, bool wordMode, bool allowFallback)
         {
             int gen = p.BeginJob(engine);
             if (engine == "deepseek" && !cfg.HasKey)
@@ -1367,19 +1686,25 @@ namespace HuaciTranslator
             job.Cancelled = delegate { return p.IsGone || p.Generation != gen; };
             job.OnDelta = delegate(string piece) { Ui(p, delegate { p.Append(gen, piece); }); };
             job.OnDone = delegate { Ui(p, delegate { p.Finish(gen); }); };
+            if (!toEn && !malay)
+                job.OnSource = delegate(string lang)
+                {
+                    // 本地没认出来、但谷歌识别为马来语/印尼语时，更正弹窗上的方向标签
+                    if (lang == "ms" || lang == "id") Ui(p, delegate { if (p.Generation == gen) p.SetDirection(DirectionLabel(lang, wordMode)); });
+                };
             job.OnError = delegate(string err)
             {
                 Ui(p, delegate
                 {
                     if (engine == "google" && allowFallback && c.Fallback && c.HasKey && p.Generation == gen)
                     {
-                        RunJob(p, text, "deepseek", toEn, wordMode, false);
+                        RunJob(p, text, "deepseek", toEn, malay, wordMode, false);
                         p.SetNote("谷歌暂时用不了，这次已自动改用 DeepSeek。");
                     }
                     else p.Fail(gen, err, false);
                 });
             };
-            ThreadPool.QueueUserWorkItem(delegate { Translator.Run(c, engine, text, toEn, wordMode, job); });
+            ThreadPool.QueueUserWorkItem(delegate { Translator.Run(c, engine, text, toEn, malay, wordMode, job); });
         }
 
         static void Ui(Popup p, MethodInvoker a)
