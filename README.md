@@ -1,4 +1,4 @@
-# 划词翻译 使用说明 / User Guide（v0.2）
+# 划词翻译 使用说明 / User Guide（v0.3）
 
 **中文** | [English](#english)
 
@@ -67,6 +67,7 @@
 - **谷歌一直失败**：检查代理是否开启了“系统代理”，或者切换到 DeepSeek。
 - **401 / 402 错误**：DeepSeek Key 不对 / 余额不足。
 - **杀毒软件报警**：程序会监听鼠标、模拟按键来取词，且没有数字签名，个别杀软可能误报，添加信任即可。源码全部在 `HuaciTranslator.cs` 里。
+- **程序意外退出**：v0.3 起程序会自动重新启动并弹出提示，原因记在程序目录的 `error.log` 里。如果反复出现，把 `error.log` 发给 Claude 即可。
 - **找不到编译器**：`build.bat` 使用系统自带的 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`，Win10 / 11 默认都有。
 
 ## 文件清单
@@ -74,6 +75,7 @@
 - `HuaciTranslator.cs`：全部源码
 - `build.bat`：一键编译并启动
 - `HuaciTranslator.exe`：编译后生成
+- `error.log`：出错时才会生成，记录出错原因
 - `config.ini`：首次运行时自动生成，**含有你的 Key，不要分享或上传**
 
 ---
@@ -147,6 +149,7 @@ Created on first run, in the same folder as the exe.
 - **Google keeps failing**: check that your proxy has "system proxy" turned on, or switch to DeepSeek.
 - **Error 401 / 402**: wrong DeepSeek key / not enough balance.
 - **Antivirus warning**: the app watches mouse clicks and simulates key presses to read the selection, and it isn't code-signed, so some antivirus tools may flag it. All the code is in `HuaciTranslator.cs`.
+- **The app quits unexpectedly**: from v0.3 it restarts itself and shows a notice. The cause is written to `error.log` in the app folder. If it keeps happening, send that file to Claude.
 - **Compiler not found**: `build.bat` uses `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`, which ships with Windows 10 and 11.
 
 ## Files
@@ -154,4 +157,5 @@ Created on first run, in the same folder as the exe.
 - `HuaciTranslator.cs`: all source code
 - `build.bat`: builds and starts the app
 - `HuaciTranslator.exe`: created by the build
+- `error.log`: created only when something goes wrong; records the cause
 - `config.ini`: created on first run. **It holds your key; never share or upload it**

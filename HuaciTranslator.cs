@@ -1,5 +1,6 @@
-// 划词翻译 HuaciTranslator v0.2
+// 划词翻译 HuaciTranslator v0.3
 // 选中文字 -> 点浮动“译”按钮 或 按热键 -> 谷歌 / DeepSeek 中英互译 -> 鼠标旁浮窗显示
+// v0.3：修复偶发闪退（剪贴板只备份安全格式；全局错误兜底 + error.log；崩溃后自动重启；鼠标监听定期重挂）
 // 只用 .NET Framework 4.x 自带的库，用 Windows 自带的 csc.exe 编译（C# 5 语法）。
 
 using System;
@@ -10,7 +11,9 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,7 +22,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("HuaciTranslator")]
-[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
 
 namespace HuaciTranslator
 {
@@ -28,6 +31,10 @@ namespace HuaciTranslator
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int value);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int RegisterApplicationRestart(string args, int flags);
+
+        static Mutex mutex;
+        static int restarting;
 
         // 按“每个显示器各自的缩放”工作：多屏缩放比例不同时，鼠标坐标和窗口坐标才是同一套（物理像素）
         static void MakeDpiAware()
@@ -38,22 +45,77 @@ namespace HuaciTranslator
         }
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
-            bool created;
-            using (Mutex m = new Mutex(true, "HuaciTranslator_SingleInstance", out created))
+            bool restarted = args.Length > 0 && args[0] == "--restarted";
+            bool created = false;
+            // 自动重启时旧进程可能还没完全退出，多等一会儿
+            for (int i = 0; i < (restarted ? 50 : 1); i++)
             {
-                if (!created)
-                {
-                    MessageBox.Show("划词翻译已经在运行了，请看右下角托盘图标。", "划词翻译");
-                    return;
-                }
-                MakeDpiAware();
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayApp());
+                try { mutex = new Mutex(true, "HuaciTranslator_SingleInstance", out created); }
+                catch (AbandonedMutexException) { created = true; }
+                if (created) break;
+                mutex.Dispose(); mutex = null;
+                Thread.Sleep(100);
             }
+            if (!created)
+            {
+                if (!restarted) MessageBox.Show("划词翻译已经在运行了，请看右下角托盘图标。", "划词翻译");
+                return;
+            }
+
+            // 兜底：任何没接住的错误都记日志；界面线程的错误忽略后继续运行，不再退出
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log.Error("界面线程", e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+            {
+                Log.Error("致命错误", e.ExceptionObject as Exception);
+                RestartSelf();
+            };
+            TaskScheduler.UnobservedTaskException += delegate(object s, UnobservedTaskExceptionEventArgs e)
+            {
+                Log.Error("后台任务", e.Exception);
+                e.SetObserved();
+            };
+            // 万一是系统层面的崩溃（上面接不住），让 Windows 自动把程序重新拉起来（运行满 60 秒后生效）
+            try { RegisterApplicationRestart("--restarted", 0); } catch { }
+
+            MakeDpiAware();
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new TrayApp(restarted));
+            try { mutex.ReleaseMutex(); } catch { }
+        }
+
+        public static void RestartSelf()
+        {
+            if (Interlocked.Exchange(ref restarting, 1) == 1) return;
+            try { mutex.ReleaseMutex(); } catch { }
+            try { Process.Start(Application.ExecutablePath, "--restarted"); } catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- 错误日志（程序目录下 error.log，超过 512KB 自动清空）
+    static class Log
+    {
+        static readonly object gate = new object();
+        public static string FilePath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "error.log"); } }
+
+        public static void Error(string where, Exception ex)
+        {
+            try
+            {
+                lock (gate)
+                {
+                    FileInfo fi = new FileInfo(FilePath);
+                    if (fi.Exists && fi.Length > 512 * 1024) fi.Delete();
+                    File.AppendAllText(FilePath,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + where + "] v0.3\r\n" +
+                        (ex == null ? "(未知错误)" : ex.ToString()) + "\r\n\r\n", new UTF8Encoding(false));
+                }
+            }
+            catch { }
         }
     }
 
@@ -85,9 +147,16 @@ namespace HuaciTranslator
         public static Config Load()
         {
             Config c = new Config();
-            if (File.Exists(FilePath))
+            string[] all = new string[0];
+            for (int i = 0; i < 5 && File.Exists(FilePath); i++)
             {
-                foreach (string raw in File.ReadAllLines(FilePath, Encoding.UTF8))
+                // 文件正被记事本保存或被杀毒软件扫描时会短暂打不开，稍等重试，不再因此闪退
+                try { all = File.ReadAllLines(FilePath, Encoding.UTF8); break; }
+                catch (IOException) { Thread.Sleep(50); }
+                catch (UnauthorizedAccessException) { break; }
+            }
+            {
+                foreach (string raw in all)
                 {
                     string line = raw.Trim();
                     if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";") || line.StartsWith("[")) continue;
@@ -124,6 +193,16 @@ namespace HuaciTranslator
 
         // 修改（或追加）配置文件里的一项，保留其他内容和注释
         public static void Set(string key, string value)
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                try { SetOnce(key, value); return; }
+                catch (IOException) { Thread.Sleep(50); }
+                catch (Exception ex) { Log.Error("写配置", ex); return; }
+            }
+        }
+
+        static void SetOnce(string key, string value)
         {
             EnsureFile();
             List<string> lines = new List<string>(File.ReadAllLines(FilePath, Encoding.UTF8));
@@ -256,6 +335,15 @@ namespace HuaciTranslator
             return Down(0x10) || Down(0x11) || Down(0x12) || Down(0x5B) || Down(0x5C);
         }
 
+        // 只备份这些常见、安全的格式。v0.2 会把剪贴板里所有格式（图元文件、Office 私有格式、
+        // 虚拟文件等）都读一遍，读到某些格式时会在系统底层崩溃，导致整个程序直接消失。
+        static readonly string[] SafeFormats =
+        {
+            DataFormats.UnicodeText, DataFormats.Text, DataFormats.Rtf, DataFormats.Html,
+            DataFormats.CommaSeparatedValue, DataFormats.FileDrop, DataFormats.Bitmap
+        };
+
+        [HandleProcessCorruptedStateExceptions, SecurityCritical]
         static IDataObject Backup()
         {
             for (int i = 0; i < 5; i++)
@@ -266,22 +354,25 @@ namespace HuaciTranslator
                     if (src == null) return null;
                     DataObject copy = new DataObject();
                     int count = 0;
-                    foreach (string f in src.GetFormats(false))
+                    foreach (string f in SafeFormats)
                     {
                         try
                         {
+                            if (!src.GetDataPresent(f, false)) continue;
                             object o = src.GetData(f, false);
                             if (o != null) { copy.SetData(f, false, o); count++; }
                         }
-                        catch { }
+                        catch (Exception ex) { Log.Error("备份剪贴板 " + f, ex); }
                     }
                     return count > 0 ? copy : null;
                 }
                 catch (ExternalException) { Thread.Sleep(30); }
+                catch (Exception ex) { Log.Error("备份剪贴板", ex); return null; }
             }
             return null;
         }
 
+        [HandleProcessCorruptedStateExceptions, SecurityCritical]
         static void Restore(IDataObject data)
         {
             for (int i = 0; i < 5; i++)
@@ -718,11 +809,13 @@ namespace HuaciTranslator
             return sb.ToString();
         }
 
+        static readonly uint SelfPid = (uint)Process.GetCurrentProcess().Id;
+
         public static bool IsOwnWindow(IntPtr h)
         {
             uint pid;
             GetWindowThreadProcessId(h, out pid);
-            return pid == (uint)Process.GetCurrentProcess().Id;
+            return pid == SelfPid;
         }
 
         [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point p, uint flags);
@@ -1178,8 +1271,10 @@ namespace HuaciTranslator
 
         void ApplyRegion()
         {
+            Region old = Region;
             using (GraphicsPath gp = Win.RoundRect(new RectangleF(0, 0, Width, Height), 8 * s))
                 Region = new Region(gp);
+            if (old != null) old.Dispose();
         }
 
         void CopyResult()
@@ -1362,7 +1457,25 @@ namespace HuaciTranslator
 
         public bool Ok { get { return hook != IntPtr.Zero; } }
 
+        // 程序卡住超过约 1 秒时，Windows 会悄悄摘掉全局鼠标监听，“译”按钮就再也不出来了。
+        // 所以定期重新挂一次（很轻量，用户无感）。
+        public void Rehook()
+        {
+            IntPtr fresh = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, proc, GetModuleHandle(null), 0);
+            if (fresh == IntPtr.Zero) return;
+            IntPtr old = hook;
+            hook = fresh;
+            if (old != IntPtr.Zero) UnhookWindowsHookEx(old);
+        }
+
         IntPtr Callback(int code, IntPtr w, IntPtr l)
+        {
+            // 这里是系统直接调进来的，错误一旦漏出去整个程序就会消失，所以全部接住
+            try { Handle(code, w, l); } catch { }
+            return CallNextHookEx(hook, code, w, l);
+        }
+
+        void Handle(int code, IntPtr w, IntPtr l)
         {
             if (code >= 0)
             {
@@ -1383,7 +1496,6 @@ namespace HuaciTranslator
                     }
                 }
             }
-            return CallNextHookEx(hook, code, w, l);
         }
 
         void OnDown(Point pt)
@@ -1441,7 +1553,9 @@ namespace HuaciTranslator
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = "HuaciTranslator";
 
-        public TrayApp()
+        readonly System.Windows.Forms.Timer rehook;
+
+        public TrayApp(bool restarted)
         {
             Config.EnsureFile();
             cfg = Config.Load();
@@ -1519,7 +1633,13 @@ namespace HuaciTranslator
                 floatBtn.ShowNear(p);
             };
 
-            Reload(false);
+            // 每 30 秒重新挂一次鼠标监听，防止被系统悄悄摘掉
+            rehook = new System.Windows.Forms.Timer();
+            rehook.Interval = 30000;
+            rehook.Tick += delegate { try { watcher.Rehook(); } catch (Exception ex) { Log.Error("重挂监听", ex); } };
+            rehook.Start();
+
+            Reload(false, restarted);
         }
 
         void SyncMenu()
@@ -1556,7 +1676,9 @@ namespace HuaciTranslator
                 tray.ShowBalloonTip(5000, "划词翻译", "DeepSeek 需要先填 API Key：双击托盘图标打开配置文件填写。", ToolTipIcon.Info);
         }
 
-        void Reload(bool announce)
+        void Reload(bool announce) { Reload(announce, false); }
+
+        void Reload(bool announce, bool restarted)
         {
             cfg = Config.Load();
             string err = null;
@@ -1564,7 +1686,9 @@ namespace HuaciTranslator
             SyncMenu();
             string how = cfg.SelectionButton ? "选中文字后点旁边的“译”按钮" : "选中文字后按热键";
             if (cfg.SelectionButton && cfg.Hotkey.Length > 0) how += "，或按 " + cfg.Hotkey;
-            if (err != null)
+            if (restarted)
+                tray.ShowBalloonTip(4000, "划词翻译", "刚才程序意外退出，已经自动重新启动。原因记在程序目录的 error.log 里。", ToolTipIcon.Info);
+            else if (err != null)
                 tray.ShowBalloonTip(5000, "划词翻译", err, ToolTipIcon.Warning);
             else if (!watcher.Ok && cfg.SelectionButton)
                 tray.ShowBalloonTip(5000, "划词翻译", "“译”按钮功能启动失败，请先用热键翻译。", ToolTipIcon.Warning);
@@ -1585,6 +1709,7 @@ namespace HuaciTranslator
                 string text = await SelectionGrabber.GrabAsync();
                 Start(text, at);
             }
+            catch (Exception ex) { Log.Error("翻译", ex); }
             finally { busy = false; }
         }
 
@@ -1607,6 +1732,7 @@ namespace HuaciTranslator
                 lastAutoText = text;
                 Start(text, Cursor.Position);
             }
+            catch (Exception ex) { Log.Error("划词即译", ex); }
             finally { busy = false; }
         }
 
@@ -1620,6 +1746,7 @@ namespace HuaciTranslator
                 string text = await SelectionGrabber.GrabAsync();
                 Start(text, at);
             }
+            catch (Exception ex) { Log.Error("翻译", ex); }
             finally { busy = false; }
         }
 
@@ -1704,7 +1831,12 @@ namespace HuaciTranslator
                     else p.Fail(gen, err, false);
                 });
             };
-            ThreadPool.QueueUserWorkItem(delegate { Translator.Run(c, engine, text, toEn, malay, wordMode, job); });
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                // 后台线程里漏出去的错误会让整个程序直接退出，这里兜住
+                try { Translator.Run(c, engine, text, toEn, malay, wordMode, job); }
+                catch (Exception ex) { Log.Error("后台翻译", ex); }
+            });
         }
 
         static void Ui(Popup p, MethodInvoker a)
@@ -1720,17 +1852,25 @@ namespace HuaciTranslator
 
         bool IsAutoStart()
         {
-            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey))
-                return k != null && k.GetValue(RunName) != null;
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey))
+                    return k != null && k.GetValue(RunName) != null;
+            }
+            catch { return false; }
         }
 
         void ToggleAutoStart()
         {
-            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+            try
             {
-                if (IsAutoStart()) k.DeleteValue(RunName, false);
-                else k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (IsAutoStart()) k.DeleteValue(RunName, false);
+                    else k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                }
             }
+            catch (Exception ex) { Log.Error("开机自启", ex); }
             SyncMenu();
         }
 
@@ -1758,6 +1898,7 @@ namespace HuaciTranslator
         protected override void ExitThreadCore()
         {
             if (current != null && !current.IsGone) current.Close();
+            rehook.Stop();
             watcher.Dispose();
             hotkey.Dispose();
             floatBtn.Close();

@@ -1,5 +1,6 @@
 # 含有 DeepSeek API Key，绝对不要上传 / Contains your DeepSeek API key - never commit
 config.ini
+error.log
 
 # 编译产物 / Build output
 *.exe
@@ -11,3 +12,6 @@ v1/
 # Windows 系统文件 / Windows files
 Thumbs.db
 desktop.ini
+
+# 运行时错误日志
+error.log
