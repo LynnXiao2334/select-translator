@@ -133,6 +133,7 @@ namespace HuaciTranslator
         public bool WordMode = true;
         public int FontSize = 11;
         public bool LockPosition = false;       // 翻译框锁定在固定位置
+        public bool Silent = false;             // 静默模式：暂停划词和热键，不弹任何东西
         public int LockX = int.MinValue, LockY = int.MinValue;  // 锁定位置（物理像素，虚拟桌面坐标）
 
         public bool HasLockPoint { get { return LockX != int.MinValue && LockY != int.MinValue; } }
@@ -178,6 +179,7 @@ namespace HuaciTranslator
                         case "word_mode": c.WordMode = Bool(v); break;
                         case "font_size": if (int.TryParse(v, out n) && n >= 8 && n <= 30) c.FontSize = n; break;
                         case "lock_position": c.LockPosition = Bool(v); break;
+                        case "silent": c.Silent = Bool(v); break;
                         case "lock_x": if (int.TryParse(v, out n)) c.LockX = n; break;
                         case "lock_y": if (int.TryParse(v, out n)) c.LockY = n; break;
                     }
@@ -253,7 +255,10 @@ namespace HuaciTranslator
                 "font_size = 11\r\n" +
                 "\r\n" +
                 "# 翻译框锁定在固定位置（1 开，0 关）。一般不用手改：拖动翻译框后点框上的「锁定」即可\r\n" +
-                "lock_position = 0\r\n";
+                "lock_position = 0\r\n" +
+                "\r\n" +
+                "# 静默模式（1 开，0 关）：暂停划词翻译和热键，托盘图标变橙色。一般在托盘图标右键菜单里切换\r\n" +
+                "silent = 0\r\n";
             File.WriteAllText(FilePath, tpl, new UTF8Encoding(true));
         }
     }
@@ -1543,7 +1548,9 @@ namespace HuaciTranslator
     {
         readonly NotifyIcon tray;
         readonly HotkeyWindow hotkey;
-        readonly ToolStripMenuItem autoStartItem, engGoogle, engDeep, selBtnItem, lockItem;
+        readonly ToolStripMenuItem autoStartItem, engGoogle, engDeep, selBtnItem, lockItem, silentItem;
+        static readonly Icon IconOn = MakeIcon(Color.FromArgb(22, 163, 74));      // 绿色：正常工作
+        static readonly Icon IconSilent = MakeIcon(Color.FromArgb(234, 88, 12));  // 橙色：静默中
         readonly FloatButton floatBtn;
         readonly SelectionWatcher watcher;
         readonly Control invoker;
@@ -1564,6 +1571,11 @@ namespace HuaciTranslator
             invoker.CreateControl();
 
             ContextMenuStrip menu = new ContextMenuStrip();
+            silentItem = new ToolStripMenuItem("静默模式（暂停划词翻译）");
+            silentItem.Font = new Font(silentItem.Font, FontStyle.Bold);
+            silentItem.Click += delegate { SetSilent(!cfg.Silent); };
+            menu.Items.Add(silentItem);
+            menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem engine = new ToolStripMenuItem("翻译引擎");
             engGoogle = new ToolStripMenuItem("谷歌翻译（免费）");
             engDeep = new ToolStripMenuItem("DeepSeek（需要 API Key）");
@@ -1608,10 +1620,10 @@ namespace HuaciTranslator
             menu.Items.Add("退出", null, delegate { ExitThread(); });
 
             tray = new NotifyIcon();
-            tray.Icon = MakeIcon();
+            tray.Icon = cfg.Silent ? IconSilent : IconOn;
             tray.ContextMenuStrip = menu;
             tray.Visible = true;
-            tray.DoubleClick += delegate { OpenConfig(); };
+            tray.DoubleClick += delegate { SetSilent(!cfg.Silent); };   // 双击托盘图标：切换静默 / 工作
 
             hotkey = new HotkeyWindow();
             hotkey.Pressed += OnHotkey;
@@ -1626,7 +1638,7 @@ namespace HuaciTranslator
             };
             watcher.SelectionLikely += delegate(Point p)
             {
-                if (busy) return;
+                if (busy || cfg.Silent) return;
                 if (current != null && !current.IsGone && current.Bounds.Contains(p)) return;
                 if (cfg.LockPosition) { AutoTranslate(); return; }   // 锁定时：划词直接翻译，不用再点“译”
                 if (!cfg.SelectionButton) return;
@@ -1648,10 +1660,33 @@ namespace HuaciTranslator
             engDeep.Checked = cfg.Engine == "deepseek";
             selBtnItem.Checked = cfg.SelectionButton;
             lockItem.Checked = cfg.LockPosition;
+            silentItem.Checked = cfg.Silent;
             autoStartItem.Checked = IsAutoStart();
-            string t = "划词翻译 · " + (cfg.Engine == "deepseek" ? "DeepSeek" : "谷歌");
-            if (cfg.Hotkey.Length > 0) t += " · " + cfg.Hotkey;
+            tray.Icon = cfg.Silent ? IconSilent : IconOn;
+            string t = "划词翻译 · " + (cfg.Silent ? "静默中（双击图标恢复）" : (cfg.Engine == "deepseek" ? "DeepSeek" : "谷歌"));
+            if (!cfg.Silent && cfg.Hotkey.Length > 0) t += " · " + cfg.Hotkey;
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+        }
+
+        // 静默模式：不弹“译”按钮、不划词即译、热键也让出来；再点一次恢复
+        void SetSilent(bool on)
+        {
+            cfg.Silent = on;
+            Config.Set("silent", on ? "1" : "0");
+            ApplyHotkey();
+            if (on)
+            {
+                floatBtn.HideNow();
+                if (current != null && !current.IsGone) current.Close();
+            }
+            SyncMenu();
+            tray.ShowBalloonTip(2000, "划词翻译", on ? "已进入静默模式，划词不再弹出。再双击托盘图标即可恢复。" : "已恢复划词翻译。", ToolTipIcon.None);
+        }
+
+        string ApplyHotkey()
+        {
+            if (cfg.Silent || cfg.Hotkey.Length == 0) { hotkey.Unregister(); return null; }
+            return hotkey.Register(cfg.Hotkey);
         }
 
         void SetLock(bool on, Point? at)
@@ -1673,7 +1708,7 @@ namespace HuaciTranslator
             Config.Set("engine", e);
             SyncMenu();
             if (e == "deepseek" && !cfg.HasKey)
-                tray.ShowBalloonTip(5000, "划词翻译", "DeepSeek 需要先填 API Key：双击托盘图标打开配置文件填写。", ToolTipIcon.Info);
+                tray.ShowBalloonTip(5000, "划词翻译", "DeepSeek 需要先填 API Key：右键托盘图标 →「编辑配置」填写。", ToolTipIcon.Info);
         }
 
         void Reload(bool announce) { Reload(announce, false); }
@@ -1682,7 +1717,7 @@ namespace HuaciTranslator
         {
             cfg = Config.Load();
             string err = null;
-            if (cfg.Hotkey.Length > 0) err = hotkey.Register(cfg.Hotkey); else hotkey.Unregister();
+            err = ApplyHotkey();
             SyncMenu();
             string how = cfg.SelectionButton ? "选中文字后点旁边的“译”按钮" : "选中文字后按热键";
             if (cfg.SelectionButton && cfg.Hotkey.Length > 0) how += "，或按 " + cfg.Hotkey;
@@ -1690,6 +1725,8 @@ namespace HuaciTranslator
                 tray.ShowBalloonTip(4000, "划词翻译", "刚才程序意外退出，已经自动重新启动。原因记在程序目录的 error.log 里。", ToolTipIcon.Info);
             else if (err != null)
                 tray.ShowBalloonTip(5000, "划词翻译", err, ToolTipIcon.Warning);
+            else if (cfg.Silent)
+                tray.ShowBalloonTip(3000, "划词翻译 静默中", "划词不会弹出。双击托盘图标即可恢复。", ToolTipIcon.None);
             else if (!watcher.Ok && cfg.SelectionButton)
                 tray.ShowBalloonTip(5000, "划词翻译", "“译”按钮功能启动失败，请先用热键翻译。", ToolTipIcon.Warning);
             else if (announce)
@@ -1700,7 +1737,7 @@ namespace HuaciTranslator
 
         async void OnHotkey(object sender, EventArgs e)
         {
-            if (busy) return;
+            if (busy || cfg.Silent) return;
             busy = true;
             floatBtn.HideNow();
             try
@@ -1874,7 +1911,7 @@ namespace HuaciTranslator
             SyncMenu();
         }
 
-        static Icon MakeIcon()
+        static Icon MakeIcon(Color color)
         {
             Bitmap bmp = new Bitmap(32, 32);
             using (Graphics g = Graphics.FromImage(bmp))
@@ -1882,7 +1919,7 @@ namespace HuaciTranslator
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                 using (GraphicsPath gp = Win.RoundRect(new RectangleF(0, 0, 31, 31), 8))
-                using (SolidBrush bg = new SolidBrush(Color.FromArgb(37, 99, 235)))
+                using (SolidBrush bg = new SolidBrush(color))
                     g.FillPath(bg, gp);
                 using (Font f = new Font("Microsoft YaHei", 18f, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (StringFormat sf = new StringFormat())

@@ -27,6 +27,6 @@ if errorlevel 1 (
 
 echo.
 echo 编译成功：%~dp0HuaciTranslator.exe
-echo 现在启动它，右下角托盘会出现一个蓝色的“译”字图标。
+echo 现在启动它，右下角托盘会出现一个绿色的“译”字图标（橙色表示静默模式）。
 start "" "%~dp0HuaciTranslator.exe"
 pause

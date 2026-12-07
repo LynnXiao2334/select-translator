@@ -7,7 +7,7 @@
 ## 安装与启动
 
 1. 把整个文件夹放到你想放的位置，例如 `C:\Tools\HuaciTranslator`。
-2. 双击 `build.bat`。看到“编译成功”后程序自动启动，托盘出现蓝色“译”字图标（可能在任务栏右下角的 ^ 折叠区里）。
+2. 双击 `build.bat`。看到“编译成功”后程序自动启动，托盘出现绿色“译”字图标（可能在任务栏右下角的 ^ 折叠区里）。图标变成橙色表示处于静默模式；**双击托盘图标**可在静默 / 工作之间切换。
 3. 选中一段文字，点旁边的“译”按钮试试。
 4. 以后直接双击 `HuaciTranslator.exe` 启动即可；也可以在托盘菜单里勾选「开机自动启动」。
 5. 升级时，把新的 `HuaciTranslator.cs` 覆盖进来，再双击 `build.bat`，它会自动关掉旧版。`config.ini` 会保留。
@@ -15,7 +15,7 @@
 ## 翻译引擎
 
 - **谷歌翻译（默认）**：免费，不用 Key。
-- **DeepSeek**：需要你自己的 API Key，译文通常更自然。在 <https://platform.deepseek.com/api_keys> 创建 Key（形如 `sk-xxxx`）并充值少量余额，然后双击托盘图标打开 `config.ini`，填到 `api_key` 后保存，再右键托盘图标点「重新加载配置」。
+- **DeepSeek**：需要你自己的 API Key，译文通常更自然。在 <https://platform.deepseek.com/api_keys> 创建 Key（形如 `sk-xxxx`）并充值少量余额，然后右键托盘图标点「编辑配置」打开 `config.ini`，填到 `api_key` 后保存，再右键托盘图标点「重新加载配置」。
 - **切换方式**：托盘图标右键 →「翻译引擎」；或者在弹窗右上角点「谷歌 / DeepSeek」，会立刻用另一个引擎重翻，并记住你的选择。
 - **自动兜底**：谷歌连不上时，如果填了 DeepSeek Key，会自动改用 DeepSeek，并在弹窗底部提示。
 
@@ -33,10 +33,11 @@
 
 | 菜单项 | 作用 |
 |---|---|
+| 静默模式（暂停划词翻译） | 勾上后划词不弹“译”按钮、不自动翻译，热键也暂停，托盘图标变橙色；再点一次恢复（绿色）。也可以直接**双击托盘图标**切换。会记住，重启后保持 |
 | 翻译引擎 | 谷歌（免费）/ DeepSeek（需要 Key） |
 | 选中文字后显示“译”按钮 | 开 / 关浮动按钮 |
 | 翻译剪贴板里的文字 | 某些软件取不到选中内容时，先手动 Ctrl+C，再点这里 |
-| 编辑配置 | 打开 config.ini（也可以双击托盘图标） |
+| 编辑配置 | 打开 config.ini |
 | 重新加载配置 | 改了热键或 Key 后点一下 |
 | 开机自动启动 | 打勾后开机自动运行 |
 | 退出 | 关闭程序 |
@@ -89,7 +90,7 @@ Select text in any app and a small blue **"译"** button appears next to it. Cli
 ## Install and run
 
 1. Put the folder wherever you like, for example `C:\Tools\HuaciTranslator`.
-2. Double-click `build.bat`. When it says the build succeeded, the app starts and a blue "译" icon appears in the system tray (it may be hidden under the ^ arrow at the bottom right of the taskbar).
+2. Double-click `build.bat`. When it says the build succeeded, the app starts and a green "译" icon appears in the system tray (it may be hidden under the ^ arrow at the bottom right of the taskbar). An orange icon means silent mode is on; **double-click the tray icon** to switch between silent and active.
 3. Select some text and click the "译" button next to it.
 4. Afterwards, start it by double-clicking `HuaciTranslator.exe`, or tick "开机自动启动" (start with Windows) in the tray menu.
 5. To upgrade, replace `HuaciTranslator.cs` with the new one and double-click `build.bat` again. It closes the running copy first. Your `config.ini` is kept.
@@ -97,7 +98,7 @@ Select text in any app and a small blue **"译"** button appears next to it. Cli
 ## Translation engines
 
 - **Google Translate (default)**: free, no key needed.
-- **DeepSeek**: needs your own API key and usually gives more natural translations. Create a key (it looks like `sk-xxxx`) at <https://platform.deepseek.com/api_keys> and add a small balance. Double-click the tray icon to open `config.ini`, put the key after `api_key`, save, then right-click the tray icon and choose "重新加载配置" (reload settings).
+- **DeepSeek**: needs your own API key and usually gives more natural translations. Create a key (it looks like `sk-xxxx`) at <https://platform.deepseek.com/api_keys> and add a small balance. Right-click the tray icon and choose "编辑配置" (edit settings) to open `config.ini`, put the key after `api_key`, save, then right-click the tray icon and choose "重新加载配置" (reload settings).
 - **Switching**: right-click the tray icon → "翻译引擎" (engine), or click "谷歌 / DeepSeek" in the top right of the popup. The popup switch re-translates right away and remembers your choice.
 - **Automatic fallback**: if Google can't be reached and a DeepSeek key is set, the app uses DeepSeek for that translation and shows a note at the bottom of the popup.
 
@@ -115,10 +116,11 @@ About cost: DeepSeek charges by usage. With the `deepseek-flash` model a typical
 
 | Item | What it does |
 |---|---|
+| 静默模式 (Silent mode) | Pauses the app: no "译" button, no auto-translate, hotkey released. The tray icon turns orange; click again to resume (green). Double-clicking the tray icon toggles it too. Remembered across restarts |
 | 翻译引擎 (Engine) | Google (free) / DeepSeek (needs a key) |
 | 选中文字后显示“译”按钮 (Show button after selecting) | Turn the floating button on or off |
 | 翻译剪贴板里的文字 (Translate clipboard) | For apps where grabbing the selection fails: press Ctrl+C yourself, then click this |
-| 编辑配置 (Edit settings) | Opens config.ini (double-clicking the tray icon does the same) |
+| 编辑配置 (Edit settings) | Opens config.ini |
 | 重新加载配置 (Reload settings) | Click after changing the hotkey or key |
 | 开机自动启动 (Start with Windows) | Run automatically when you sign in |
 | 退出 (Exit) | Quit the app |
