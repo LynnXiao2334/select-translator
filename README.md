@@ -2,7 +2,7 @@
 
 **中文** | [English](#english)
 
-在任何软件里选中一段文字，旁边会冒出一个蓝色的小 **“译”** 按钮，点一下就在鼠标旁弹出译文。也可以用热键 **Ctrl+Alt+T**。中文自动译成英文，英文自动译成中文；选中单个英文单词时显示词典式释义。
+在任何软件里选中一段文字，旁边会冒出一个蓝色的小 **“译”** 按钮，点一下就在鼠标旁弹出译文。也可以用热键 **Ctrl+Alt+T**。中文自动译成英文，英文自动译成中文；选中单个英文单词时显示词典式释义；选中英文单词或短语时还会显示英/美音标，点一下就能听发音。
 
 ## 安装与启动
 
@@ -16,16 +16,20 @@
 
 - **谷歌翻译（默认）**：免费，不用 Key。
 - **DeepSeek**：需要你自己的 API Key，译文通常更自然。在 <https://platform.deepseek.com/api_keys> 创建 Key（形如 `sk-xxxx`）并充值少量余额，然后右键托盘图标点「编辑配置」打开 `config.ini`，填到 `api_key` 后保存，再右键托盘图标点「重新加载配置」。
-- **切换方式**：托盘图标右键 →「翻译引擎」；或者在弹窗右上角点「谷歌 / DeepSeek」，会立刻用另一个引擎重翻，并记住你的选择。
-- **自动兜底**：谷歌连不上时，如果填了 DeepSeek Key，会自动改用 DeepSeek，并在弹窗底部提示。
+- **通义千问**：在阿里云百炼 <https://bailian.console.aliyun.com> 创建 API Key（形如 `sk-xxxx`），填到 `config.ini` 的 `qwen_api_key`。默认模型 `qwen-plus`，可在 `qwen_model` 改成 `qwen-flash`（更便宜）或 `qwen-max`（更强）。国际站（新加坡）的 Key 要把 `qwen_base_url` 换成 `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`。
+- **弹窗上显示哪个 AI**：一个 AI Key 都没填时，只显示「谷歌」；填了一个就显示那一个；两个都填了，只显示优先级最高的那个。优先级在托盘菜单「翻译引擎 → AI 优先级」里选，或者在 `config.ini` 里改 `ai_priority`（如 `qwen, deepseek` 表示千问优先）。
+- **切换方式**：托盘图标右键 →「翻译引擎」；或者在弹窗右上角点「谷歌」或 AI 按钮，会立刻用另一个引擎重翻，并记住你的选择。
+- **自动兜底**：谷歌连不上时，如果填了 AI 的 Key，会自动改用优先级最高的 AI，并在弹窗底部提示。
 
 关于谷歌翻译：用的是谷歌翻译网页版的免费接口，**不是官方付费接口**，偶尔可能被限流。**中国大陆网络通常要开代理才能连上谷歌**；本程序走 Windows 的“系统代理”设置，代理软件里打开“系统代理”模式即可。
 
-关于费用：DeepSeek 按用量计费，`deepseek-flash` 模型下一次几十到几百字的划词翻译花费极低，具体以 [DeepSeek 官网价格](https://api-docs.deepseek.com/quick_start/pricing) 为准。
+关于费用：DeepSeek 和千问都按用量计费，`deepseek-flash` 模型下一次几十到几百字的划词翻译花费极低，具体以 [DeepSeek 官网价格](https://api-docs.deepseek.com/quick_start/pricing) 为准。
 
 ## 弹窗操作
 
 - 右上角：切换引擎、复制译文、关闭。
+- 音标行（英文单词或 3 个词以内的短语）：显示 `英 /ˈlaɪbrəri/` 和 `美 /ˈlaɪbreri/`，点哪个就播放英式或美式真人发音。音标和发音来自有道词典的免费接口，第一次播放某个词要联网下载，之后有缓存；连不上时改用 Windows 自带的英文语音朗读。
+- **朗读快捷键 `Ctrl+Alt+S`**：翻译框开着时，把框里的单词按英式、美式依次各读一遍；没有翻译框时，直接朗读当前选中的英文（单词/短语用真人发音，整句用 Windows 语音）。可在 `config.ini` 的 `speak_hotkey` 里修改。
 - 译文可以直接用鼠标选中一部分复制。
 - 按 `Esc` 或点弹窗外面就关闭。
 
@@ -34,7 +38,7 @@
 | 菜单项 | 作用 |
 |---|---|
 | 静默模式（暂停划词翻译） | 勾上后划词不弹“译”按钮、不自动翻译，热键也暂停，托盘图标变橙色；再点一次恢复（绿色）。也可以直接**双击托盘图标**切换。会记住，重启后保持 |
-| 翻译引擎 | 谷歌（免费）/ DeepSeek（需要 Key） |
+| 翻译引擎 | 谷歌（免费）/ AI 翻译（DeepSeek 或千问，需要 Key）；「AI 优先级」选填了多个 Key 时用哪个 |
 | 选中文字后显示“译”按钮 | 开 / 关浮动按钮 |
 | 翻译剪贴板里的文字 | 某些软件取不到选中内容时，先手动 Ctrl+C，再点这里 |
 | 编辑配置 | 打开 config.ini |
@@ -48,15 +52,21 @@
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `engine` | `google` | `google` 或 `deepseek` |
+| `engine` | `google` | `google` 或 `ai` |
 | `api_key` | 空 | DeepSeek Key，只用谷歌可以不填；也可以改用环境变量 `DEEPSEEK_API_KEY` |
 | `selection_button` | 1 | 选中后显示“译”按钮，0 关闭 |
 | `hotkey` | `Ctrl+Alt+T` | 例：`Alt+Q`、`Ctrl+Shift+F1`；留空则不用热键 |
-| `fallback` | 1 | 谷歌连不上时自动改用 DeepSeek |
+| `fallback` | 1 | 谷歌连不上时自动改用 AI |
 | `model` | `deepseek-flash` | 可改 `deepseek-v4-pro`（更强，也更贵） |
 | `base_url` | `https://api.deepseek.com` | 一般不用改 |
+| `qwen_api_key` | 空 | 千问 Key；也可以用环境变量 `DASHSCOPE_API_KEY` |
+| `qwen_model` | `qwen-plus` | 可改 `qwen-flash`、`qwen-max` |
+| `qwen_base_url` | 中国站地址 | 国际站 Key 改成 `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
+| `ai_priority` | `deepseek, qwen` | 填了多个 Key 时，排在前面的优先 |
 | `max_chars` | 4000 | 单次最多翻译字数，防止误选整篇 |
 | `word_mode` | 1 | 单个英文单词显示词典释义 |
+| `phonetic` | 1 | 英文单词/短语显示英美音标和发音按钮 |
+| `speak_hotkey` | Ctrl+Alt+S | 朗读快捷键，留空则不用 |
 | `font_size` | 11 | 浮窗字号 |
 
 ## 常见问题
@@ -65,8 +75,8 @@
 - **没选中文字也出现了按钮**：程序看不到你到底有没有选中文字，只能根据“拖动 / 双击”来判断；按钮几秒后会自己消失。
 - **提示“没有取到选中的文字”**：少数软件（部分游戏、以管理员身份运行的程序）不接受模拟复制。可以先手动 Ctrl+C，再用托盘菜单「翻译剪贴板里的文字」。
 - **热键没反应**：可能被其他软件占用（启动时会弹提示），在配置里换一个。
-- **谷歌一直失败**：检查代理是否开启了“系统代理”，或者切换到 DeepSeek。
-- **401 / 402 错误**：DeepSeek Key 不对 / 余额不足。
+- **谷歌一直失败**：检查代理是否开启了“系统代理”，或者换用 AI 翻译。
+- **401 / 402 错误**：AI 的 Key 不对 / 余额不足。千问报 401 时，还要检查 Key 和 `qwen_base_url` 是不是同一个站（中国站 / 国际站）。
 - **杀毒软件报警**：程序会监听鼠标、模拟按键来取词，且没有数字签名，个别杀软可能误报，添加信任即可。源码全部在 `HuaciTranslator.cs` 里。
 - **程序意外退出**：v0.3 起程序会自动重新启动并弹出提示，原因记在程序目录的 `error.log` 里。如果反复出现，把 `error.log` 发给 Claude 即可。
 - **找不到编译器**：`build.bat` 使用系统自带的 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`，Win10 / 11 默认都有。
@@ -85,7 +95,7 @@
 
 # English
 
-Select text in any app and a small blue **"译"** button appears next to it. Click it and the translation pops up next to your cursor. You can also press **Ctrl+Alt+T**. Chinese is translated to English and English to Chinese automatically. Selecting a single English word shows a dictionary-style entry.
+Select text in any app and a small blue **"译"** button appears next to it. Click it and the translation pops up next to your cursor. You can also press **Ctrl+Alt+T**. Chinese is translated to English and English to Chinese automatically. Selecting a single English word shows a dictionary-style entry. English words and short phrases also show UK/US phonetics; click one to hear it.
 
 ## Install and run
 
@@ -99,16 +109,20 @@ Select text in any app and a small blue **"译"** button appears next to it. Cli
 
 - **Google Translate (default)**: free, no key needed.
 - **DeepSeek**: needs your own API key and usually gives more natural translations. Create a key (it looks like `sk-xxxx`) at <https://platform.deepseek.com/api_keys> and add a small balance. Right-click the tray icon and choose "编辑配置" (edit settings) to open `config.ini`, put the key after `api_key`, save, then right-click the tray icon and choose "重新加载配置" (reload settings).
-- **Switching**: right-click the tray icon → "翻译引擎" (engine), or click "谷歌 / DeepSeek" in the top right of the popup. The popup switch re-translates right away and remembers your choice.
-- **Automatic fallback**: if Google can't be reached and a DeepSeek key is set, the app uses DeepSeek for that translation and shows a note at the bottom of the popup.
+- **Qwen (通义千问)**: create an API key in Alibaba Cloud Model Studio <https://bailian.console.aliyun.com> and put it after `qwen_api_key` in `config.ini`. The default model is `qwen-plus`; set `qwen_model` to `qwen-flash` (cheaper) or `qwen-max` (stronger). For an international (Singapore) key, set `qwen_base_url` to `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`.
+- **Which AI the popup shows**: with no AI key, only "谷歌" (Google) is shown. With one key, that AI is shown. With both, only the one with the highest priority is shown. Pick the priority in the tray menu under "翻译引擎 → AI 优先级", or set `ai_priority` in `config.ini` (`qwen, deepseek` puts Qwen first).
+- **Switching**: right-click the tray icon → "翻译引擎" (engine), or click "谷歌" or the AI button in the top right of the popup. The popup switch re-translates right away and remembers your choice.
+- **Automatic fallback**: if Google can't be reached and an AI key is set, the app uses the highest-priority AI for that translation and shows a note at the bottom of the popup.
 
 About Google Translate: the app uses the free web endpoint, **not the official paid API**, so it may occasionally be rate-limited. **In mainland China it usually needs a proxy.** The app follows the Windows system proxy setting, so turn on "system proxy" mode in your proxy tool.
 
-About cost: DeepSeek charges by usage. With the `deepseek-flash` model a typical selection of a few dozen to a few hundred characters costs very little. See [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing) for current prices.
+About cost: DeepSeek and Qwen charge by usage. With the `deepseek-flash` model a typical selection of a few dozen to a few hundred characters costs very little. See [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing) for current prices.
 
 ## Popup
 
 - Top right: switch engine, copy the translation, close.
+- Phonetics row (English words or phrases of up to 3 words): shows `英 /ˈlaɪbrəri/` (UK) and `美 /ˈlaɪbreri/` (US). Click one to play a recorded UK or US pronunciation. Phonetics and audio come from Youdao Dictionary's free endpoint; each word is downloaded once and then cached. If Youdao can't be reached, the built-in Windows English voice reads it instead.
+- **Speak shortcut `Ctrl+Alt+S`**: with a popup open, reads its word in UK then US pronunciation. With no popup, reads the currently selected English (recorded audio for words and phrases, the Windows voice for whole sentences). Change it with `speak_hotkey` in `config.ini`.
 - You can select part of the translation with the mouse and copy it.
 - Press `Esc` or click outside the popup to close it.
 
@@ -117,7 +131,7 @@ About cost: DeepSeek charges by usage. With the `deepseek-flash` model a typical
 | Item | What it does |
 |---|---|
 | 静默模式 (Silent mode) | Pauses the app: no "译" button, no auto-translate, hotkey released. The tray icon turns orange; click again to resume (green). Double-clicking the tray icon toggles it too. Remembered across restarts |
-| 翻译引擎 (Engine) | Google (free) / DeepSeek (needs a key) |
+| 翻译引擎 (Engine) | Google (free) / AI (DeepSeek or Qwen, needs a key); "AI 优先级" picks which AI to use when both keys are set |
 | 选中文字后显示“译”按钮 (Show button after selecting) | Turn the floating button on or off |
 | 翻译剪贴板里的文字 (Translate clipboard) | For apps where grabbing the selection fails: press Ctrl+C yourself, then click this |
 | 编辑配置 (Edit settings) | Opens config.ini |
@@ -131,15 +145,21 @@ Created on first run, in the same folder as the exe.
 
 | Key | Default | Description |
 |---|---|---|
-| `engine` | `google` | `google` or `deepseek` |
+| `engine` | `google` | `google` or `ai` |
 | `api_key` | empty | DeepSeek key. Not needed for Google. The `DEEPSEEK_API_KEY` environment variable also works |
 | `selection_button` | 1 | Show the "译" button after selecting; 0 turns it off |
 | `hotkey` | `Ctrl+Alt+T` | e.g. `Alt+Q`, `Ctrl+Shift+F1`; leave empty for no hotkey |
-| `fallback` | 1 | Use DeepSeek when Google can't be reached |
+| `fallback` | 1 | Use the AI when Google can't be reached |
 | `model` | `deepseek-flash` | `deepseek-v4-pro` is stronger but costs more |
 | `base_url` | `https://api.deepseek.com` | Normally leave as is |
+| `qwen_api_key` | empty | Qwen key. The `DASHSCOPE_API_KEY` environment variable also works |
+| `qwen_model` | `qwen-plus` | Or `qwen-flash`, `qwen-max` |
+| `qwen_base_url` | China endpoint | For international keys use `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
+| `ai_priority` | `deepseek, qwen` | When several keys are set, the first one wins |
 | `max_chars` | 4000 | Maximum characters per translation, so a huge accidental selection doesn't waste credit |
 | `word_mode` | 1 | Dictionary entry for single English words |
+| `phonetic` | 1 | UK/US phonetics and pronunciation buttons for English words and phrases |
+| `speak_hotkey` | Ctrl+Alt+S | Speak shortcut; leave empty to turn it off |
 | `font_size` | 11 | Popup font size |
 
 ## FAQ
@@ -148,8 +168,8 @@ Created on first run, in the same folder as the exe.
 - **The button appears when nothing is selected**: the app can't see whether text is actually selected, so it guesses from drags and double-clicks. The button hides itself after a few seconds.
 - **"没有取到选中的文字" (no selected text found)**: a few apps (some games, apps running as administrator) ignore simulated copy. Press Ctrl+C yourself, then use "Translate clipboard" in the tray menu.
 - **The hotkey does nothing**: another app may already use it (you'll see a notice at startup). Choose another one in the settings.
-- **Google keeps failing**: check that your proxy has "system proxy" turned on, or switch to DeepSeek.
-- **Error 401 / 402**: wrong DeepSeek key / not enough balance.
+- **Google keeps failing**: check that your proxy has "system proxy" turned on, or switch to AI translation.
+- **Error 401 / 402**: wrong AI key / not enough balance. For Qwen 401, also check that the key and `qwen_base_url` are from the same site (China or international).
 - **Antivirus warning**: the app watches mouse clicks and simulates key presses to read the selection, and it isn't code-signed, so some antivirus tools may flag it. All the code is in `HuaciTranslator.cs`.
 - **The app quits unexpectedly**: from v0.3 it restarts itself and shows a notice. The cause is written to `error.log` in the app folder. If it keeps happening, send that file to Claude.
 - **Compiler not found**: `build.bat` uses `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`, which ships with Windows 10 and 11.

@@ -1,5 +1,5 @@
 // 划词翻译 HuaciTranslator v0.3
-// 选中文字 -> 点浮动“译”按钮 或 按热键 -> 谷歌 / DeepSeek 中英互译 -> 鼠标旁浮窗显示
+// 选中文字 -> 点浮动“译”按钮 或 按热键 -> 谷歌 / DeepSeek / 千问 中英互译 -> 鼠标旁浮窗显示
 // v0.3：修复偶发闪退（剪贴板只备份安全格式；全局错误兜底 + error.log；崩溃后自动重启；鼠标监听定期重挂）
 // 只用 .NET Framework 4.x 自带的库，用 Windows 自带的 csc.exe 编译（C# 5 语法）。
 
@@ -126,11 +126,30 @@ namespace HuaciTranslator
         public string BaseUrl = "https://api.deepseek.com";
         public string Model = "deepseek-flash";
         public string Hotkey = "Ctrl+Alt+T";
-        public string Engine = "google";        // google | deepseek
+        public string SpeakHotkey = "Ctrl+Alt+S";   // 朗读快捷键
+        public string Engine = "google";        // google | ai（用优先级最高、已填 Key 的 AI）
+        public string QwenKey = "";
+        public string QwenBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+        public string QwenModel = "qwen-plus";
+        public List<string> AiPriority = new List<string>(AiIds);   // AI 优先级，前面的优先
+
+        public static readonly string[] AiIds = { "deepseek", "qwen" };
+        public static string AiName(string id) { return id == "qwen" ? "千问" : id == "deepseek" ? "DeepSeek" : "谷歌"; }
+        public string KeyOf(string id) { return id == "qwen" ? QwenKey : id == "deepseek" ? ApiKey : ""; }
+
+        // 已填 Key 的 AI 里优先级最高的那个；一个都没填返回 null
+        public string ActiveAi
+        {
+            get { foreach (string id in AiPriority) if (KeyOf(id).Length > 0) return id; return null; }
+        }
+
+        // 实际用的引擎：选了 AI 但一个 Key 都没填时，退回谷歌
+        public string EffectiveEngine { get { return Engine == "google" ? "google" : (ActiveAi ?? "google"); } }
         public bool SelectionButton = true;
-        public bool Fallback = true;            // 谷歌连不上时自动改用 DeepSeek（需已填 Key）
+        public bool Fallback = true;            // 谷歌连不上时自动改用 AI（需已填 Key）
         public int MaxChars = 4000;
         public bool WordMode = true;
+        public bool Phonetic = true;            // 英文单词/短语显示音标和发音按钮
         public int FontSize = 11;
         public bool LockPosition = false;       // 翻译框锁定在固定位置
         public bool Silent = false;             // 静默模式：暂停划词和热键，不弹任何东西
@@ -172,11 +191,28 @@ namespace HuaciTranslator
                         case "base_url": if (v.Length > 0) c.BaseUrl = v.TrimEnd('/'); break;
                         case "model": if (v.Length > 0) c.Model = v; break;
                         case "hotkey": c.Hotkey = v; break;
-                        case "engine": c.Engine = v.ToLowerInvariant().StartsWith("deep") ? "deepseek" : "google"; break;
+                        case "speak_hotkey": c.SpeakHotkey = v; break;
+                        case "engine": c.Engine = v.ToLowerInvariant().StartsWith("google") || v.Length == 0 ? "google" : "ai"; break;
+                        case "qwen_api_key": c.QwenKey = v; break;
+                        case "qwen_base_url": if (v.Length > 0) c.QwenBaseUrl = v.TrimEnd('/'); break;
+                        case "qwen_model": if (v.Length > 0) c.QwenModel = v; break;
+                        case "ai_priority":
+                        {
+                            List<string> order = new List<string>();
+                            foreach (string part in v.ToLowerInvariant().Split(new char[] { ',', '，', ' ', '>' }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                string id = part.StartsWith("deep") ? "deepseek" : (part.StartsWith("qwen") || part == "千问" || part == "通义千问") ? "qwen" : null;
+                                if (id != null && !order.Contains(id)) order.Add(id);
+                            }
+                            foreach (string id in AiIds) if (!order.Contains(id)) order.Add(id);
+                            c.AiPriority = order;
+                            break;
+                        }
                         case "selection_button": c.SelectionButton = Bool(v); break;
                         case "fallback": c.Fallback = Bool(v); break;
                         case "max_chars": if (int.TryParse(v, out n) && n > 0) c.MaxChars = n; break;
                         case "word_mode": c.WordMode = Bool(v); break;
+                        case "phonetic": c.Phonetic = Bool(v); break;
                         case "font_size": if (int.TryParse(v, out n) && n >= 8 && n <= 30) c.FontSize = n; break;
                         case "lock_position": c.LockPosition = Bool(v); break;
                         case "silent": c.Silent = Bool(v); break;
@@ -189,6 +225,11 @@ namespace HuaciTranslator
             {
                 string env = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
                 c.ApiKey = string.IsNullOrEmpty(env) ? "" : env.Trim();
+            }
+            if (c.QwenKey.Length == 0 || c.QwenKey.StartsWith("在这里"))
+            {
+                string env = Environment.GetEnvironmentVariable("DASHSCOPE_API_KEY");
+                c.QwenKey = string.IsNullOrEmpty(env) ? "" : env.Trim();
             }
             return c;
         }
@@ -226,7 +267,7 @@ namespace HuaciTranslator
             string tpl =
                 "# 划词翻译 配置文件（改完保存后，在托盘图标右键点「重新加载配置」）\r\n" +
                 "\r\n" +
-                "# 翻译引擎：google（免费，无需 Key）或 deepseek（需要下面的 api_key）\r\n" +
+                "# 翻译引擎：google（免费，无需 Key）或 ai（用下面优先级最高、已填 Key 的 AI）\r\n" +
                 "engine = google\r\n" +
                 "\r\n" +
                 "# DeepSeek API Key，在 https://platform.deepseek.com/api_keys 创建，形如 sk-xxxx（只用谷歌可以不填）\r\n" +
@@ -238,7 +279,10 @@ namespace HuaciTranslator
                 "# 热键（留空则不用热键）：Ctrl / Alt / Shift / Win 加字母、数字或 F1~F12，例如 Ctrl+Alt+T\r\n" +
                 "hotkey = Ctrl+Alt+T\r\n" +
                 "\r\n" +
-                "# 谷歌连不上时，自动改用 DeepSeek（需要已填 api_key）\r\n" +
+                "# 朗读快捷键（留空则不用）：有翻译框时读框里的英文单词（英式、美式各读一遍），没有时读当前选中的英文\r\n" +
+                "speak_hotkey = Ctrl+Alt+S\r\n" +
+                "\r\n" +
+                "# 谷歌连不上时，自动改用 AI（需要至少填了一个 AI 的 Key）\r\n" +
                 "fallback = 1\r\n" +
                 "\r\n" +
                 "# DeepSeek 模型：deepseek-flash（便宜快速，推荐）或 deepseek-v4-pro（更强，更贵）\r\n" +
@@ -251,6 +295,9 @@ namespace HuaciTranslator
                 "# 选中单个英文单词时，显示词典式释义（1 开，0 关）\r\n" +
                 "word_mode = 1\r\n" +
                 "\r\n" +
+                "# 选中英文单词或短语时，显示英/美音标和发音按钮（1 开，0 关）\r\n" +
+                "phonetic = 1\r\n" +
+                "\r\n" +
                 "# 浮窗字号\r\n" +
                 "font_size = 11\r\n" +
                 "\r\n" +
@@ -259,7 +306,33 @@ namespace HuaciTranslator
                 "\r\n" +
                 "# 静默模式（1 开，0 关）：暂停划词翻译和热键，托盘图标变橙色。一般在托盘图标右键菜单里切换\r\n" +
                 "silent = 0\r\n";
-            File.WriteAllText(FilePath, tpl, new UTF8Encoding(true));
+            File.WriteAllText(FilePath, tpl + QwenBlock, new UTF8Encoding(true));
+        }
+
+        const string QwenBlock =
+                "\r\n" +
+                "# ---- 通义千问（阿里云百炼）\r\n" +
+                "# API Key 在 https://bailian.console.aliyun.com 创建，形如 sk-xxxx（不用千问可以不填）\r\n" +
+                "qwen_api_key = \r\n" +
+                "# 模型：qwen-plus（推荐）、qwen-flash（更便宜更快）、qwen-max（更强，更贵）\r\n" +
+                "qwen_model = qwen-plus\r\n" +
+                "# 国际站（新加坡）的 Key 要把地址换成 https://dashscope-intl.aliyuncs.com/compatible-mode/v1\r\n" +
+                "qwen_base_url = https://dashscope.aliyuncs.com/compatible-mode/v1\r\n" +
+                "\r\n" +
+                "# AI 优先级：填了多个 Key 时，翻译框只显示排在最前面的那个。例：qwen, deepseek 表示千问优先\r\n" +
+                "ai_priority = deepseek, qwen\r\n";
+
+        // 老配置文件里没有千问的设置项，补到文件末尾，方便直接填写
+        public static void EnsureQwenBlock()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return;
+                string all = File.ReadAllText(FilePath, Encoding.UTF8);
+                if (all.Contains("qwen_api_key")) return;
+                File.AppendAllText(FilePath, QwenBlock, new UTF8Encoding(false));
+            }
+            catch (Exception ex) { Log.Error("补充千问配置", ex); }
         }
     }
 
@@ -331,7 +404,14 @@ namespace HuaciTranslator
     {
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
         [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+        [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
         const uint KEYUP = 0x2;
+
+        // 带上硬件扫描码：有些软件按扫描码认键，扫描码为 0 时会漏掉 Ctrl
+        static void Key(byte vk, bool up)
+        {
+            keybd_event(vk, (byte)MapVirtualKey(vk, 0 /*MAPVK_VK_TO_VSC*/), up ? KEYUP : 0, UIntPtr.Zero);
+        }
 
         static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
@@ -413,18 +493,27 @@ namespace HuaciTranslator
             IDataObject saved = Backup();
             try { Clipboard.Clear(); } catch { }
 
-            keybd_event(0x11, 0, 0, UIntPtr.Zero);          // Ctrl down
-            keybd_event(0x43, 0, 0, UIntPtr.Zero);          // C down
-            keybd_event(0x43, 0, KEYUP, UIntPtr.Zero);      // C up
-            keybd_event(0x11, 0, KEYUP, UIntPtr.Zero);      // Ctrl up
-
+            // 模拟 Ctrl+C。以前四个按键一口气发出去，有些软件（实时查询按键状态的）处理到 C 时
+            // Ctrl 已经抬起，收到的就是普通的 c，会把选中的单词替换成 c。
+            // 现在按键之间留出间隔，并且一直按住 Ctrl，直到复制完成或等够时间再抬起。
             string text = null;
-            for (int i = 0; i < 40; i++)                    // 最多等约 800ms
+            bool ctrlHeld = true;
+            Key(0x11, false);                               // Ctrl down
+            try
             {
-                await Task.Delay(20);
-                text = TryGetText();
-                if (!string.IsNullOrEmpty(text)) break;
+                await Task.Delay(30);
+                Key(0x43, false);                           // C down
+                await Task.Delay(30);
+                Key(0x43, true);                            // C up
+                for (int i = 0; i < 40; i++)                // 最多等约 800ms
+                {
+                    await Task.Delay(20);
+                    if (i == 4) { Key(0x11, true); ctrlHeld = false; }   // 约 100ms 后抬起 Ctrl，不影响用户后续打字
+                    text = TryGetText();
+                    if (!string.IsNullOrEmpty(text)) break;
+                }
             }
+            finally { if (ctrlHeld) Key(0x11, true); }      // 无论如何都要抬起 Ctrl
             await Task.Delay(30);
             Restore(saved);
             return text;
@@ -504,12 +593,12 @@ namespace HuaciTranslator
         {
             try
             {
-                if (engine == "deepseek") DeepSeek(cfg, text, toEnglish, malay, wordMode, job);
+                if (engine == "deepseek" || engine == "qwen") Chat(cfg, engine, text, toEnglish, malay, wordMode, job);
                 else Google(text, toEnglish, malay, wordMode, job);
             }
             catch (WebException ex)
             {
-                job.OnError(engine == "deepseek" ? DescribeDeepSeekError(ex) : DescribeGoogleError(ex));
+                job.OnError(engine == "google" ? DescribeGoogleError(ex) : DescribeAiError(engine, ex));
             }
             catch (Exception ex)
             {
@@ -539,7 +628,7 @@ namespace HuaciTranslator
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     body = sr.ReadToEnd();
                 if (body.TrimStart().StartsWith("<"))
-                    throw new Exception("谷歌暂时限制了访问（请求太频繁），过一会再试，或切换到 DeepSeek。");
+                    throw new Exception("谷歌暂时限制了访问（请求太频繁），过一会再试，或换用 AI 翻译。");
 
                 Dictionary<string, object> o = js.DeserializeObject(body) as Dictionary<string, object>;
                 if (o == null) throw new Exception("谷歌返回了看不懂的内容。");
@@ -619,18 +708,18 @@ namespace HuaciTranslator
         static string DescribeGoogleError(WebException ex)
         {
             HttpWebResponse r = ex.Response as HttpWebResponse;
-            if (r != null && (int)r.StatusCode == 429) return "谷歌暂时限制了访问（请求太频繁），过一会再试，或切换到 DeepSeek。";
-            if (r != null) return "谷歌翻译返回错误 " + (int)r.StatusCode + "，可以先切换到 DeepSeek。";
-            return "连不上谷歌翻译。国内网络一般要开代理（并开启“系统代理”）才能用，或者切换到 DeepSeek。";
+            if (r != null && (int)r.StatusCode == 429) return "谷歌暂时限制了访问（请求太频繁），过一会再试，或换用 AI 翻译。";
+            if (r != null) return "谷歌翻译返回错误 " + (int)r.StatusCode + "，可以先换用 AI 翻译。";
+            return "连不上谷歌翻译。国内网络一般要开代理（并开启“系统代理”）才能用，或者换用 AI 翻译（在配置里填 DeepSeek 或千问的 Key）。";
         }
 
-        // ---------- DeepSeek（流式）
+        // ---------- AI 翻译：DeepSeek / 千问（都是 OpenAI 兼容接口，流式）
         static string SystemPrompt(bool toEnglish, bool malay, bool wordMode)
         {
             if (wordMode && malay)
                 return "你是马来语-汉语词典。用户给出一个马来语单词，请用简洁中文输出：第一行为词根（如有前后缀变化），之后每行一个“词性. 释义”，最多4行，最后给1个简短例句及中文翻译。不要输出其他内容。";
             if (wordMode)
-                return "你是英汉词典。用户给出一个英文单词，请用简洁中文输出：第一行为音标（如有），之后每行一个“词性. 释义”，最多4行，最后给1个简短例句及中文翻译。不要输出其他内容。";
+                return "你是英汉词典。用户给出一个英文单词，请用简洁中文输出：每行一个“词性. 释义”，最多4行，最后给1个简短例句及中文翻译。不要输出其他内容。";
             if (toEnglish)
                 return "You are a professional translator. Translate the user's text into natural, fluent English. Output only the translation, with no explanations, notes or quotation marks. Keep the original line breaks and formatting. Leave code, URLs and proper nouns as they are.";
             if (malay)
@@ -638,25 +727,33 @@ namespace HuaciTranslator
             return "你是专业翻译。把用户给出的文本翻译成自然、通顺的简体中文。只输出译文，不要解释、不要加引号或注释。保留原文的换行和格式，代码、网址和专有名词保持原样。";
         }
 
-        static void DeepSeek(Config cfg, string text, bool toEnglish, bool malay, bool wordMode, Job job)
+        static void Chat(Config cfg, string engine, string text, bool toEnglish, bool malay, bool wordMode, Job job)
         {
+            bool qwen = engine == "qwen";
             JavaScriptSerializer js = new JavaScriptSerializer();
             js.MaxJsonLength = int.MaxValue;
             Dictionary<string, object> body = new Dictionary<string, object>();
-            body["model"] = cfg.Model;
+            body["model"] = qwen ? cfg.QwenModel : cfg.Model;
             body["stream"] = true;
-            body["temperature"] = 1.3;  // DeepSeek 文档对翻译场景建议 1.3
-            Dictionary<string, object> thinking = new Dictionary<string, object>();
-            thinking["type"] = "disabled";  // 翻译不需要思考模式，关掉更快更省
-            body["thinking"] = thinking;
+            if (qwen)
+            {
+                body["enable_thinking"] = false;  // 翻译不需要思考模式，关掉更快更省
+            }
+            else
+            {
+                body["temperature"] = 1.3;  // DeepSeek 文档对翻译场景建议 1.3
+                Dictionary<string, object> thinking = new Dictionary<string, object>();
+                thinking["type"] = "disabled";  // 翻译不需要思考模式，关掉更快更省
+                body["thinking"] = thinking;
+            }
             body["messages"] = new object[] { Msg("system", SystemPrompt(toEnglish, malay, wordMode)), Msg("user", text) };
             byte[] payload = Encoding.UTF8.GetBytes(js.Serialize(body));
 
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(cfg.BaseUrl + "/chat/completions");
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create((qwen ? cfg.QwenBaseUrl : cfg.BaseUrl) + "/chat/completions");
             req.Method = "POST";
             req.ContentType = "application/json";
             req.Accept = "text/event-stream";
-            req.Headers["Authorization"] = "Bearer " + cfg.ApiKey;
+            req.Headers["Authorization"] = "Bearer " + cfg.KeyOf(engine);
             req.Timeout = 30000;
             req.ReadWriteTimeout = 60000;
             req.ContentLength = payload.Length;
@@ -703,18 +800,27 @@ namespace HuaciTranslator
             catch { return null; }
         }
 
-        static string DescribeDeepSeekError(WebException ex)
+        static string DescribeAiError(string engine, WebException ex)
         {
+            string name = Config.AiName(engine);
             HttpWebResponse r = ex.Response as HttpWebResponse;
             if (r == null)
             {
-                if (ex.Status == WebExceptionStatus.Timeout) return "连接 DeepSeek 超时，请检查网络。";
-                return "连不上 DeepSeek：" + ex.Message;
+                if (ex.Status == WebExceptionStatus.Timeout) return "连接 " + name + " 超时，请检查网络。";
+                return "连不上 " + name + "：" + ex.Message;
             }
             int code = (int)r.StatusCode;
             string detail = "";
             try { using (StreamReader sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8)) detail = sr.ReadToEnd(); } catch { }
             if (detail.Length > 300) detail = detail.Substring(0, 300);
+            if (engine == "qwen")
+            {
+                if (code == 401) return "千问 API Key 无效（401）。请在「编辑配置」里检查 qwen_api_key；国际站的 Key 还要把 qwen_base_url 换成国际站地址。";
+                if (code == 429) return "千问请求太频繁（429），稍等一下再试。";
+                if (detail.Contains("Arrearage")) return "千问账户欠费，请到阿里云百炼控制台充值。";
+                if (detail.Contains("model_not_found") || detail.Contains("Model not exist")) return "千问模型名不对，请检查配置里的 qwen_model（例如 qwen-plus）。";
+                return "千问返回错误 " + code + "：" + detail;
+            }
             switch (code)
             {
                 case 401: return "DeepSeek API Key 无效（401）。请在托盘菜单「编辑配置」里检查 api_key。";
@@ -726,6 +832,215 @@ namespace HuaciTranslator
     }
 
     // ---------------------------------------------------------------- 外观
+    // ---------------------------------------------------------------- 音标与发音（有道词典免费接口）
+    static class Phonetics
+    {
+        // 适合查音标的：英文单词或不超过 3 个词的短语
+        public static bool Eligible(string s)
+        {
+            string t = s.Trim();
+            if (t.Length == 0 || t.Length > 40) return false;
+            int words = 1;
+            for (int i = 0; i < t.Length; i++)
+            {
+                char ch = t[i];
+                if (ch == ' ') { if (i > 0 && t[i - 1] != ' ') words++; continue; }
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '\'')) return false;
+            }
+            return words <= 3;
+        }
+
+        // 返回 { 英式, 美式 }，查不到返回 null
+        public static string[] Lookup(string q)
+        {
+            string url = "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=" + Uri.EscapeDataString(q.Trim());
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+            req.Timeout = 6000;
+            req.ReadWriteTimeout = 8000;
+            string body;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                body = sr.ReadToEnd();
+            Dictionary<string, object> o = new JavaScriptSerializer().DeserializeObject(body) as Dictionary<string, object>;
+            if (o == null || !o.ContainsKey("simple")) return null;
+            Dictionary<string, object> simple = o["simple"] as Dictionary<string, object>;
+            IList words = simple != null && simple.ContainsKey("word") ? simple["word"] as IList : null;
+            Dictionary<string, object> w = words != null && words.Count > 0 ? words[0] as Dictionary<string, object> : null;
+            if (w == null) return null;
+            string uk = First(w, "ukphone"), us = First(w, "usphone");
+            if (uk == null && us == null) return null;
+            return new string[] { uk, us };
+        }
+
+        // 有的词有两种读法（如 ˈlaɪbrəri; ˈlaɪbri），只取第一种
+        static string First(Dictionary<string, object> w, string key)
+        {
+            string v = w.ContainsKey(key) ? w[key] as string : null;
+            if (string.IsNullOrEmpty(v)) return null;
+            int i = v.IndexOf(';');
+            if (i > 0) v = v.Substring(0, i);
+            v = v.Trim();
+            return v.Length == 0 ? null : v;
+        }
+    }
+
+    static class Speaker
+    {
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+        static extern int mciSendString(string command, StringBuilder ret, int retLen, IntPtr callback);
+
+        static Control ui;
+        static int seq;
+        static object sapi;
+        static string CacheDir { get { return Path.Combine(Path.GetTempPath(), "HuaciTranslator-voice"); } }
+
+        public static void Init(Control uiControl) { ui = uiControl; }
+
+        static readonly Queue<string> queue = new Queue<string>();
+        static System.Windows.Forms.Timer poll;
+        static int pollSeq, gapTicks;
+
+        // 在 UI 线程调用。types 依次播放：1 = 英式，2 = 美式（如 {1, 2} 先英后美）。
+        // 单词和短语用有道真人发音；取不到、或者是整句话时，用 Windows 自带的英文语音朗读
+        public static void Speak(string text, params int[] types)
+        {
+            if (ui == null || string.IsNullOrEmpty(text) || types == null || types.Length == 0) return;
+            text = text.Trim();
+            int my = Interlocked.Increment(ref seq);   // 新的朗读打断旧的
+            StopPlayback();
+            if (!Phonetics.Eligible(text)) { Safe(delegate { SapiSpeak(text); }); return; }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<string> files = new List<string>();
+                try
+                {
+                    foreach (int t in types)
+                    {
+                        string f = Fetch(text, t);
+                        if (f == null) { files = null; break; }
+                        files.Add(f);
+                    }
+                }
+                catch (Exception ex) { Log.Error("下载发音", ex); files = null; }
+                try
+                {
+                    ui.BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (my != seq) return;   // 连按时只读最后一次
+                        Safe(delegate
+                        {
+                            if (files == null) { SapiSpeak(text); return; }
+                            foreach (string f in files) queue.Enqueue(f);
+                            PlayNext(my);
+                        });
+                    });
+                }
+                catch { }
+            });
+        }
+
+        static void Safe(MethodInvoker a)
+        {
+            try { a(); } catch (Exception ex) { Log.Error("播放发音", ex); }
+        }
+
+        static void PlayNext(int my)
+        {
+            if (my != seq || queue.Count == 0) return;
+            if (!PlayFile(queue.Dequeue())) { queue.Clear(); return; }
+            if (queue.Count == 0) return;
+            if (poll == null)
+            {
+                poll = new System.Windows.Forms.Timer();
+                poll.Interval = 100;
+                poll.Tick += delegate
+                {
+                    StringBuilder mode = new StringBuilder(32);
+                    mciSendString("status huacivoice mode", mode, mode.Capacity, IntPtr.Zero);
+                    if (mode.ToString() == "playing") { gapTicks = 0; return; }
+                    if (++gapTicks < 3) return;          // 两遍之间停顿约 0.3 秒
+                    poll.Stop();
+                    Safe(delegate { PlayNext(pollSeq); });
+                };
+            }
+            pollSeq = my; gapTicks = 0;
+            poll.Start();
+        }
+
+        static void StopPlayback()
+        {
+            queue.Clear();
+            if (poll != null) poll.Stop();
+            mciSendString("close huacivoice", null, 0, IntPtr.Zero);
+        }
+
+        static string Fetch(string text, int type)
+        {
+            Directory.CreateDirectory(CacheDir);
+            StringBuilder name = new StringBuilder();
+            foreach (char ch in text.ToLowerInvariant()) name.Append(char.IsLetter(ch) ? ch : '_');
+            string path = Path.Combine(CacheDir, name + "_" + type + ".mp3");
+            if (File.Exists(path) && new FileInfo(path).Length > 500) return path;
+
+            string url = "https://dict.youdao.com/dictvoice?audio=" + Uri.EscapeDataString(text) + "&type=" + type;
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+            req.Timeout = 6000;
+            req.ReadWriteTimeout = 8000;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            {
+                if (resp.ContentType == null || !resp.ContentType.StartsWith("audio")) return null;
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    resp.GetResponseStream().CopyTo(ms);
+                    if (ms.Length < 500) return null;
+                    string tmp = path + ".part";
+                    File.WriteAllBytes(tmp, ms.ToArray());
+                    if (File.Exists(path)) File.Delete(path);
+                    File.Move(tmp, path);
+                }
+            }
+            return path;
+        }
+
+        static bool PlayFile(string path)
+        {
+            mciSendString("close huacivoice", null, 0, IntPtr.Zero);
+            if (mciSendString("open \"" + path + "\" type mpegvideo alias huacivoice", null, 0, IntPtr.Zero) != 0) return false;
+            return mciSendString("play huacivoice from 0", null, 0, IntPtr.Zero) == 0;
+        }
+
+        // Windows 自带语音（SAPI），优先挑英文语音
+        static void SapiSpeak(string text)
+        {
+            Type t = Type.GetTypeFromProgID("SAPI.SpVoice");
+            if (t == null) return;
+            const System.Reflection.BindingFlags Call = System.Reflection.BindingFlags.InvokeMethod;
+            if (sapi == null)
+            {
+                sapi = Activator.CreateInstance(t);
+                try
+                {
+                    object voices = t.InvokeMember("GetVoices", Call, null, sapi, new object[] { "Language=409", "" });
+                    int n = (int)voices.GetType().InvokeMember("Count", System.Reflection.BindingFlags.GetProperty, null, voices, null);
+                    if (n > 0)
+                    {
+                        object v = voices.GetType().InvokeMember("Item", Call, null, voices, new object[] { 0 });
+                        t.InvokeMember("Voice", System.Reflection.BindingFlags.SetProperty, null, sapi, new object[] { v });
+                    }
+                }
+                catch { }
+            }
+            t.InvokeMember("Speak", Call, null, sapi, new object[] { text, 1 | 2 });   // 异步 + 打断上一次
+        }
+
+        public static void Stop()
+        {
+            try { mciSendString("close huacivoice", null, 0, IntPtr.Zero); } catch { }
+        }
+    }
+
     class Theme
     {
         public Color Bg, Text, Sub, Border, Hover, Accent, AccentBg, AccentHover, Error, Warn;
@@ -913,12 +1228,23 @@ namespace HuaciTranslator
         public volatile int Generation;
         public event Action<string> EngineRequested;
         public event Action<bool, Point> LockChanged;   // 点了锁定/解锁，或锁定状态下拖到了新位置
+        public event Action<int> SpeakRequested;        // 点了发音按钮：1 = 英式，2 = 美式
+        readonly List<Pill> phoneBtns = new List<Pill>();
+        readonly List<int> phoneTypes = new List<int>();
+        public string SpeakText;                         // 可以朗读的英文（单词/短语），null 表示没有
+        public string SpeakHint;                         // 发音按钮的提示文字（含快捷键）
+        public int[] SpeakOrder { get { return phoneTypes.Count > 0 ? phoneTypes.ToArray() : new int[] { 1, 2 }; } }
+        readonly ToolTip tips = new ToolTip();
+        Font phoneFont;
 
         int P { get { return (int)(14 * s); } }
         int HeaderH { get { return (int)(26 * s); } }
 
-        public Popup(Theme theme, int fontSize, string direction, Point at, bool isLocked)
+        readonly string aiId;   // 翻译框上显示的 AI（优先级最高、已填 Key 的），null = 不显示 AI 按钮
+
+        public Popup(Theme theme, int fontSize, string direction, Point at, bool isLocked, string ai)
         {
+            aiId = ai;
             th = theme;
             this.fontSize = fontSize;
             locked = isLocked;
@@ -946,7 +1272,8 @@ namespace HuaciTranslator
             dir.Text = direction;
 
             gBtn = new Pill("谷歌", th, small);
-            dBtn = new Pill("DeepSeek", th, small);
+            dBtn = new Pill(Config.AiName(ai), th, small);
+            dBtn.Visible = ai != null;
             copyBtn = new Pill("复制", th, small);
             closeBtn = new Pill("✕", th, small);
             lockBtn = new Pill("锁定", th, small);
@@ -964,7 +1291,7 @@ namespace HuaciTranslator
             };
             copyBtn.Visible = false;
             gBtn.Click += delegate { if (EngineRequested != null && !gBtn.Active) EngineRequested("google"); };
-            dBtn.Click += delegate { if (EngineRequested != null && !dBtn.Active) EngineRequested("deepseek"); };
+            dBtn.Click += delegate { if (EngineRequested != null && !dBtn.Active && aiId != null) EngineRequested(aiId); };
             copyBtn.Click += delegate { CopyResult(); };
             closeBtn.Click += delegate { Close(); };
 
@@ -1057,8 +1384,8 @@ namespace HuaciTranslator
         public int BeginJob(string engine)
         {
             Generation++;
-            gBtn.Active = engine != "deepseek";
-            dBtn.Active = engine == "deepseek";
+            gBtn.Active = engine == "google";
+            dBtn.Active = engine != "google";
             gBtn.Invalidate(); dBtn.Invalidate();
             sb.Length = 0;
             jobWidth = 0;
@@ -1142,6 +1469,13 @@ namespace HuaciTranslator
             foreach (Pill p in new Pill[] { gBtn, dBtn, copyBtn, closeBtn, lockBtn }) { p.Font = small; p.FitWidth(s); }
             closeBtn.Width = closeBtn.Height;
             box.Font = Win.UiFont(fontSize, s, FontStyle.Regular);
+            if (phoneBtns.Count > 0)
+            {
+                Font oldPhone = phoneFont;
+                phoneFont = PhoneFont();
+                foreach (Pill b in phoneBtns) { b.Font = phoneFont; b.FitWidth(s); }
+                if (oldPhone != null) oldPhone.Dispose();
+            }
             jobWidth = 0;
             if (oldSmall != null) oldSmall.Dispose();
             if (oldBox != null) oldBox.Dispose();
@@ -1190,6 +1524,32 @@ namespace HuaciTranslator
             return Rectangle.FromLTRB(l, t, r, b);
         }
 
+        // 音标行：英 /…/ 🔊  美 /…/ 🔊；查不到音标时只给一个朗读按钮
+        public void SetPhonetics(string uk, string us)
+        {
+            if (IsGone || phoneBtns.Count > 0) return;
+            phoneFont = PhoneFont();
+            if (uk == null && us == null) AddPhone("🔊 朗读", 2);
+            else if (uk == null || us == null || uk == us) AddPhone("英/美 /" + (uk ?? us) + "/  🔊", us != null ? 2 : 1);
+            else { AddPhone("英 /" + uk + "/  🔊", 1); AddPhone("美 /" + us + "/  🔊", 2); }
+            Relayout();
+        }
+
+        void AddPhone(string text, int type)
+        {
+            Pill b = new Pill(text, th, phoneFont);
+            b.Active = true;
+            b.FitWidth(s);
+            b.Click += delegate { if (SpeakRequested != null) SpeakRequested(type); };
+            if (!string.IsNullOrEmpty(SpeakHint)) tips.SetToolTip(b, SpeakHint);
+            phoneBtns.Add(b);
+            phoneTypes.Add(type);
+            Controls.Add(b);
+        }
+
+        // 音标用 Segoe UI：国际音标符号显示得比雅黑完整
+        Font PhoneFont() { return new Font("Segoe UI", 10f * 96f / 72f * s, FontStyle.Regular, GraphicsUnit.Pixel); }
+
         public void SetNote(string msg)
         {
             note.Text = msg ?? "";
@@ -1216,9 +1576,12 @@ namespace HuaciTranslator
             int natural = TextRenderer.MeasureText(t, box.Font).Width;
             int W = Math.Max(minW, Math.Min(maxW, natural + 2 * p + (int)(12 * s)));
             // 顶栏放得下：方向文字 + 各个按钮
-            int headerNeed = 2 * p + dir.PreferredWidth + lockBtn.Width + gBtn.Width + dBtn.Width + closeBtn.Width +
+            int headerNeed = 2 * p + dir.PreferredWidth + lockBtn.Width + gBtn.Width + (dBtn.Visible ? dBtn.Width : 0) + closeBtn.Width +
                              (copyBtn.Visible ? copyBtn.Width + (int)(8 * s) : 0) + (int)(24 * s);
             if (W < headerNeed) W = headerNeed;
+            int phoneNeed = 2 * p;
+            foreach (Pill b in phoneBtns) phoneNeed += b.Width + (int)(8 * s);
+            if (phoneBtns.Count > 0 && W < phoneNeed) W = phoneNeed;
             if (W < jobWidth) W = jobWidth;
             jobWidth = W;
 
@@ -1233,12 +1596,22 @@ namespace HuaciTranslator
             closeBtn.Location = new Point(W - p - closeBtn.Width + (int)(6 * s), y0);
             int x = closeBtn.Left - (int)(2 * s);
             if (copyBtn.Visible) { copyBtn.Location = new Point(x - copyBtn.Width, y0); x = copyBtn.Left - (int)(8 * s); }
-            dBtn.Location = new Point(x - dBtn.Width, y0);
-            gBtn.Location = new Point(dBtn.Left - gBtn.Width - (int)(2 * s), y0);
+            if (dBtn.Visible)
+            {
+                dBtn.Location = new Point(x - dBtn.Width, y0);
+                x = dBtn.Left - (int)(2 * s);
+            }
+            gBtn.Location = new Point(x - gBtn.Width, y0);
             lockBtn.Location = new Point(gBtn.Left - lockBtn.Width - (int)(8 * s), y0);
             dir.Location = new Point(p - (int)(2 * s), y0 + (gBtn.Height - dir.PreferredHeight) / 2);
 
             int y = y0 + HeaderH + (int)(8 * s);
+            if (phoneBtns.Count > 0)
+            {
+                int px = p - (int)(6 * s);
+                foreach (Pill b in phoneBtns) { b.Location = new Point(px, y - (int)(2 * s)); px = b.Right + (int)(8 * s); }
+                y += phoneBtns[0].Height + (int)(9 * s);
+            }
             box.Bounds = new Rectangle(p, y, textW, textH);
             y += textH;
             if (note.Visible)
@@ -1324,6 +1697,7 @@ namespace HuaciTranslator
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             IsGone = true;
+            tips.Dispose();
             clickWatch.Stop(); clickWatch.Dispose();
             fade.Stop(); fade.Dispose();
             base.OnFormClosed(e);
@@ -1547,8 +1921,8 @@ namespace HuaciTranslator
     class TrayApp : ApplicationContext
     {
         readonly NotifyIcon tray;
-        readonly HotkeyWindow hotkey;
-        readonly ToolStripMenuItem autoStartItem, engGoogle, engDeep, selBtnItem, lockItem, silentItem;
+        readonly HotkeyWindow hotkey, speakKey;
+        readonly ToolStripMenuItem autoStartItem, engGoogle, engAi, prioDeep, prioQwen, selBtnItem, lockItem, silentItem;
         static readonly Icon IconOn = MakeIcon(Color.FromArgb(22, 163, 74));      // 绿色：正常工作
         static readonly Icon IconSilent = MakeIcon(Color.FromArgb(234, 88, 12));  // 橙色：静默中
         readonly FloatButton floatBtn;
@@ -1565,10 +1939,12 @@ namespace HuaciTranslator
         public TrayApp(bool restarted)
         {
             Config.EnsureFile();
+            Config.EnsureQwenBlock();
             cfg = Config.Load();
 
             invoker = new Control();
             invoker.CreateControl();
+            Speaker.Init(invoker);
 
             ContextMenuStrip menu = new ContextMenuStrip();
             silentItem = new ToolStripMenuItem("静默模式（暂停划词翻译）");
@@ -1578,11 +1954,20 @@ namespace HuaciTranslator
             menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem engine = new ToolStripMenuItem("翻译引擎");
             engGoogle = new ToolStripMenuItem("谷歌翻译（免费）");
-            engDeep = new ToolStripMenuItem("DeepSeek（需要 API Key）");
+            engAi = new ToolStripMenuItem("AI 翻译");
             engGoogle.Click += delegate { SetEngine("google"); };
-            engDeep.Click += delegate { SetEngine("deepseek"); };
+            engAi.Click += delegate { SetEngine("ai"); };
             engine.DropDownItems.Add(engGoogle);
-            engine.DropDownItems.Add(engDeep);
+            engine.DropDownItems.Add(engAi);
+            engine.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem prio = new ToolStripMenuItem("AI 优先级（填了多个 Key 时用哪个）");
+            prioDeep = new ToolStripMenuItem("DeepSeek 优先");
+            prioQwen = new ToolStripMenuItem("千问优先");
+            prioDeep.Click += delegate { SetPriority("deepseek"); };
+            prioQwen.Click += delegate { SetPriority("qwen"); };
+            prio.DropDownItems.Add(prioDeep);
+            prio.DropDownItems.Add(prioQwen);
+            engine.DropDownItems.Add(prio);
             menu.Items.Add(engine);
             selBtnItem = new ToolStripMenuItem("选中文字后显示“译”按钮");
             selBtnItem.Click += delegate
@@ -1627,6 +2012,8 @@ namespace HuaciTranslator
 
             hotkey = new HotkeyWindow();
             hotkey.Pressed += OnHotkey;
+            speakKey = new HotkeyWindow();
+            speakKey.Pressed += OnSpeakHotkey;
 
             floatBtn = new FloatButton();
             floatBtn.Pressed += OnFloatPressed;
@@ -1656,14 +2043,19 @@ namespace HuaciTranslator
 
         void SyncMenu()
         {
-            engGoogle.Checked = cfg.Engine != "deepseek";
-            engDeep.Checked = cfg.Engine == "deepseek";
+            string ai = cfg.ActiveAi;
+            string eff = cfg.EffectiveEngine;
+            engGoogle.Checked = eff == "google";
+            engAi.Checked = eff != "google";
+            engAi.Text = ai == null ? "AI 翻译（还没填 DeepSeek 或千问的 Key）" : "AI 翻译：" + Config.AiName(ai);
+            prioDeep.Checked = cfg.AiPriority[0] == "deepseek";
+            prioQwen.Checked = cfg.AiPriority[0] == "qwen";
             selBtnItem.Checked = cfg.SelectionButton;
             lockItem.Checked = cfg.LockPosition;
             silentItem.Checked = cfg.Silent;
             autoStartItem.Checked = IsAutoStart();
             tray.Icon = cfg.Silent ? IconSilent : IconOn;
-            string t = "划词翻译 · " + (cfg.Silent ? "静默中（双击图标恢复）" : (cfg.Engine == "deepseek" ? "DeepSeek" : "谷歌"));
+            string t = "划词翻译 · " + (cfg.Silent ? "静默中（双击图标恢复）" : Config.AiName(cfg.EffectiveEngine));
             if (!cfg.Silent && cfg.Hotkey.Length > 0) t += " · " + cfg.Hotkey;
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
         }
@@ -1685,8 +2077,34 @@ namespace HuaciTranslator
 
         string ApplyHotkey()
         {
-            if (cfg.Silent || cfg.Hotkey.Length == 0) { hotkey.Unregister(); return null; }
-            return hotkey.Register(cfg.Hotkey);
+            string err = null;
+            if (cfg.Silent || cfg.Hotkey.Length == 0) hotkey.Unregister(); else err = hotkey.Register(cfg.Hotkey);
+            string err2 = null;
+            if (cfg.Silent || cfg.SpeakHotkey.Length == 0) speakKey.Unregister(); else err2 = speakKey.Register(cfg.SpeakHotkey);
+            if (err2 != null) err2 = err2.Replace("热键", "朗读快捷键");
+            return err == null ? err2 : err2 == null ? err : err + "\n" + err2;
+        }
+
+        // 朗读快捷键：有翻译框就读框里的单词（英式、美式依次各读一遍），没有就读当前选中的英文
+        async void OnSpeakHotkey(object sender, EventArgs e)
+        {
+            if (cfg.Silent) return;
+            if (current != null && !current.IsGone && current.SpeakText != null)
+            {
+                Speaker.Speak(current.SpeakText, current.SpeakOrder);
+                return;
+            }
+            if (busy) return;
+            busy = true;
+            try
+            {
+                string t = await SelectionGrabber.GrabAsync();
+                t = t == null ? "" : t.Trim();
+                if (t.Length == 0 || t.Length > 500 || Translator.ToEnglish(t) || Translator.IsMalay(t)) return;
+                Speaker.Speak(t, Phonetics.Eligible(t) ? new int[] { 1, 2 } : new int[] { 2 });
+            }
+            catch (Exception ex) { Log.Error("朗读", ex); }
+            finally { busy = false; }
         }
 
         void SetLock(bool on, Point? at)
@@ -1702,13 +2120,24 @@ namespace HuaciTranslator
             SyncMenu();
         }
 
+        // e：google，或 ai / deepseek / qwen（都算 AI，实际用优先级最高、已填 Key 的那个）
         void SetEngine(string e)
         {
-            cfg.Engine = e;
-            Config.Set("engine", e);
+            cfg.Engine = e == "google" ? "google" : "ai";
+            Config.Set("engine", cfg.Engine);
             SyncMenu();
-            if (e == "deepseek" && !cfg.HasKey)
-                tray.ShowBalloonTip(5000, "划词翻译", "DeepSeek 需要先填 API Key：右键托盘图标 →「编辑配置」填写。", ToolTipIcon.Info);
+            if (cfg.Engine == "ai" && cfg.ActiveAi == null)
+                tray.ShowBalloonTip(5000, "划词翻译", "AI 翻译需要先填 Key：右键托盘图标 →「编辑配置」，填 api_key（DeepSeek）或 qwen_api_key（千问）。", ToolTipIcon.Info);
+        }
+
+        void SetPriority(string first)
+        {
+            List<string> order = new List<string>();
+            order.Add(first);
+            foreach (string id in Config.AiIds) if (id != first) order.Add(id);
+            cfg.AiPriority = order;
+            Config.Set("ai_priority", string.Join(", ", order.ToArray()));
+            SyncMenu();
         }
 
         void Reload(bool announce) { Reload(announce, false); }
@@ -1808,7 +2237,7 @@ namespace HuaciTranslator
             // 锁定位置所在的屏幕还在（外接屏可能被拔掉了），就显示在锁定位置，否则照常显示在鼠标旁
             bool useLock = cfg.LockPosition && cfg.HasLockPoint && Win.OnAnyScreen(new Point(cfg.LockX + 8, cfg.LockY + 8));
             Point lockPt = new Point(cfg.LockX, cfg.LockY);
-            Popup p = new Popup(Theme.Current(), cfg.FontSize, direction, useLock ? new Point(lockPt.X + 8, lockPt.Y + 8) : at, cfg.LockPosition);
+            Popup p = new Popup(Theme.Current(), cfg.FontSize, direction, useLock ? new Point(lockPt.X + 8, lockPt.Y + 8) : at, cfg.LockPosition, cfg.ActiveAi);
             current = p;
             p.LockChanged += delegate(bool on, Point where) { SetLock(on, where); };
 
@@ -1819,16 +2248,28 @@ namespace HuaciTranslator
                 SetEngine(eng);
                 RunJob(p, src, eng, toEn, malay, wordMode, false);
             };
+            if (cfg.Phonetic && !toEn && !malay && Phonetics.Eligible(text))
+            {
+                p.SpeakText = src;
+                p.SpeakHint = "点击朗读" + (cfg.SpeakHotkey.Length > 0 ? "；按 " + cfg.SpeakHotkey + " 英式、美式依次读一遍" : "");
+                p.SpeakRequested += delegate(int type) { Speaker.Speak(src, type); };
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    string[] ph = null;
+                    try { ph = Phonetics.Lookup(src); } catch (Exception ex) { Log.Error("查音标", ex); }
+                    Ui(p, delegate { p.SetPhonetics(ph == null ? null : ph[0], ph == null ? null : ph[1]); });
+                });
+            }
             if (useLock) p.ShowFixed(lockPt); else p.ShowAt(at);
             if (old != null && !old.IsGone) old.Close();   // 新框显示后再关旧框
 
             if (text.Length == 0)
             {
-                int g = p.BeginJob(cfg.Engine);
+                int g = p.BeginJob(cfg.EffectiveEngine);
                 p.Fail(g, "没有取到选中的文字。少数软件不支持，可以先手动 Ctrl+C，再用托盘菜单「翻译剪贴板里的文字」。", true);
                 return;
             }
-            RunJob(p, text, cfg.Engine, toEn, malay, wordMode, true);
+            RunJob(p, text, cfg.EffectiveEngine, toEn, malay, wordMode, true);
         }
 
         static string DirectionLabel(string srcLang, bool wordMode)
@@ -1840,9 +2281,9 @@ namespace HuaciTranslator
         void RunJob(Popup p, string text, string engine, bool toEn, bool malay, bool wordMode, bool allowFallback)
         {
             int gen = p.BeginJob(engine);
-            if (engine == "deepseek" && !cfg.HasKey)
+            if (engine != "google" && cfg.KeyOf(engine).Length == 0)
             {
-                p.Fail(gen, "DeepSeek 需要 API Key。右键托盘图标 →「编辑配置」填写；或者点上面的「谷歌」免费翻译。", true);
+                p.Fail(gen, Config.AiName(engine) + " 需要 API Key。右键托盘图标 →「编辑配置」填写；或者点上面的「谷歌」免费翻译。", true);
                 return;
             }
             Config c = cfg;
@@ -1860,10 +2301,11 @@ namespace HuaciTranslator
             {
                 Ui(p, delegate
                 {
-                    if (engine == "google" && allowFallback && c.Fallback && c.HasKey && p.Generation == gen)
+                    string backup = c.ActiveAi;
+                    if (engine == "google" && allowFallback && c.Fallback && backup != null && p.Generation == gen)
                     {
-                        RunJob(p, text, "deepseek", toEn, malay, wordMode, false);
-                        p.SetNote("谷歌暂时用不了，这次已自动改用 DeepSeek。");
+                        RunJob(p, text, backup, toEn, malay, wordMode, false);
+                        p.SetNote("谷歌暂时用不了，这次已自动改用 " + Config.AiName(backup) + "。");
                     }
                     else p.Fail(gen, err, false);
                 });
@@ -1935,9 +2377,11 @@ namespace HuaciTranslator
         protected override void ExitThreadCore()
         {
             if (current != null && !current.IsGone) current.Close();
+            Speaker.Stop();
             rehook.Stop();
             watcher.Dispose();
             hotkey.Dispose();
+            speakKey.Dispose();
             floatBtn.Close();
             tray.Visible = false;
             tray.Dispose();
