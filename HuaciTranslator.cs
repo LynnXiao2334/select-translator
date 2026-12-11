@@ -126,7 +126,7 @@ namespace HuaciTranslator
         public string BaseUrl = "https://api.deepseek.com";
         public string Model = "deepseek-flash";
         public string Hotkey = "Ctrl+Alt+T";
-        public string SpeakHotkey = "Ctrl+Alt+S";   // 朗读快捷键
+        public string SpeakHotkey = "F3";           // 朗读快捷键（只在翻译框打开时生效）
         public string Engine = "google";        // google | ai（用优先级最高、已填 Key 的 AI）
         public string QwenKey = "";
         public string QwenBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1";
@@ -279,8 +279,8 @@ namespace HuaciTranslator
                 "# 热键（留空则不用热键）：Ctrl / Alt / Shift / Win 加字母、数字或 F1~F12，例如 Ctrl+Alt+T\r\n" +
                 "hotkey = Ctrl+Alt+T\r\n" +
                 "\r\n" +
-                "# 朗读快捷键（留空则不用）：有翻译框时读框里的英文单词（英式、美式各读一遍），没有时读当前选中的英文\r\n" +
-                "speak_hotkey = Ctrl+Alt+S\r\n" +
+                "# 朗读快捷键（留空则不用）：只在翻译框打开、且有音标时生效，英式、美式依次各读一遍。翻译框有焦点时按空格也行\r\n" +
+                "speak_hotkey = F3\r\n" +
                 "\r\n" +
                 "# 谷歌连不上时，自动改用 AI（需要至少填了一个 AI 的 Key）\r\n" +
                 "fallback = 1\r\n" +
@@ -912,17 +912,14 @@ namespace HuaciTranslator
             if (!Phonetics.Eligible(text)) { Safe(delegate { SapiSpeak(text); }); return; }
             ThreadPool.QueueUserWorkItem(delegate
             {
+                // 英式、美式分别下载；有道偶尔对其中一个报错，就只放拿到的那个，一个都没拿到才用 Windows 语音
                 List<string> files = new List<string>();
-                try
+                foreach (int t in types)
                 {
-                    foreach (int t in types)
-                    {
-                        string f = Fetch(text, t);
-                        if (f == null) { files = null; break; }
-                        files.Add(f);
-                    }
+                    try { string f = Fetch(text, t); if (f != null) files.Add(f); }
+                    catch (Exception ex) { Log.Error("下载发音（" + (t == 1 ? "英" : "美") + "）" + text, ex); }
                 }
-                catch (Exception ex) { Log.Error("下载发音", ex); files = null; }
+                if (files.Count == 0) files = null;
                 try
                 {
                     ui.BeginInvoke((MethodInvoker)delegate
@@ -947,9 +944,15 @@ namespace HuaciTranslator
 
         static void PlayNext(int my)
         {
-            if (my != seq || queue.Count == 0) return;
-            if (!PlayFile(queue.Dequeue())) { queue.Clear(); return; }
-            if (queue.Count == 0) return;
+            if (my != seq) return;
+            bool played = false;
+            while (queue.Count > 0 && !played)   // 某个文件放不了，就接着放下一个
+            {
+                string f = queue.Dequeue();
+                played = PlayFile(f);
+                if (!played) Log.Error("播放发音", new Exception("打不开音频文件 " + Path.GetFileName(f)));
+            }
+            if (!played || queue.Count == 0) return;
             if (poll == null)
             {
                 poll = new System.Windows.Forms.Timer();
@@ -980,8 +983,12 @@ namespace HuaciTranslator
             Directory.CreateDirectory(CacheDir);
             StringBuilder name = new StringBuilder();
             foreach (char ch in text.ToLowerInvariant()) name.Append(char.IsLetter(ch) ? ch : '_');
-            string path = Path.Combine(CacheDir, name + "_" + type + ".mp3");
-            if (File.Exists(path) && new FileInfo(path).Length > 500) return path;
+            string stem = Path.Combine(CacheDir, name + "_" + type);
+            // 有道大多返回 mp3，个别词（如 adaptation）返回的是 wav，按实际格式存扩展名，否则播放器打不开
+            string mp3 = stem + ".mp3", wav = stem + ".wav";
+            if (File.Exists(mp3) && IsWav(mp3)) { try { if (File.Exists(wav)) File.Delete(wav); File.Move(mp3, wav); } catch { } }
+            if (File.Exists(wav) && new FileInfo(wav).Length > 500) return wav;
+            if (File.Exists(mp3) && new FileInfo(mp3).Length > 500) return mp3;
 
             string url = "https://dict.youdao.com/dictvoice?audio=" + Uri.EscapeDataString(text) + "&type=" + type;
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
@@ -995,19 +1002,35 @@ namespace HuaciTranslator
                 {
                     resp.GetResponseStream().CopyTo(ms);
                     if (ms.Length < 500) return null;
+                    byte[] data = ms.ToArray();
+                    bool isWav = data.Length > 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+                                 data[8] == 'W' && data[9] == 'A' && data[10] == 'V' && data[11] == 'E';
+                    string path = isWav ? wav : mp3;
                     string tmp = path + ".part";
-                    File.WriteAllBytes(tmp, ms.ToArray());
+                    File.WriteAllBytes(tmp, data);
                     if (File.Exists(path)) File.Delete(path);
                     File.Move(tmp, path);
+                    return path;
                 }
             }
-            return path;
+        }
+
+        static bool IsWav(string file)
+        {
+            try
+            {
+                byte[] h = new byte[12];
+                using (FileStream fs = File.OpenRead(file)) if (fs.Read(h, 0, 12) < 12) return false;
+                return Encoding.ASCII.GetString(h, 0, 4) == "RIFF" && Encoding.ASCII.GetString(h, 8, 4) == "WAVE";
+            }
+            catch { return false; }
         }
 
         static bool PlayFile(string path)
         {
             mciSendString("close huacivoice", null, 0, IntPtr.Zero);
-            if (mciSendString("open \"" + path + "\" type mpegvideo alias huacivoice", null, 0, IntPtr.Zero) != 0) return false;
+            string kind = path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ? "waveaudio" : "mpegvideo";
+            if (mciSendString("open \"" + path + "\" type " + kind + " alias huacivoice", null, 0, IntPtr.Zero) != 0) return false;
             return mciSendString("play huacivoice from 0", null, 0, IntPtr.Zero) == 0;
         }
 
@@ -1228,7 +1251,8 @@ namespace HuaciTranslator
         public volatile int Generation;
         public event Action<string> EngineRequested;
         public event Action<bool, Point> LockChanged;   // 点了锁定/解锁，或锁定状态下拖到了新位置
-        public event Action<int> SpeakRequested;        // 点了发音按钮：1 = 英式，2 = 美式
+        public event Action<int> SpeakRequested;
+        public event Action SpeakAllRequested;          // 翻译框有焦点时按空格：英式、美式依次读        // 点了发音按钮：1 = 英式，2 = 美式
         readonly List<Pill> phoneBtns = new List<Pill>();
         readonly List<int> phoneTypes = new List<int>();
         public string SpeakText;                         // 可以朗读的英文（单词/短语），null 表示没有
@@ -1318,6 +1342,7 @@ namespace HuaciTranslator
             KeyDown += delegate(object o, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Escape) Close();
+                else if (e.KeyCode == Keys.Space && SpeakText != null && SpeakAllRequested != null) { SpeakAllRequested(); e.Handled = true; e.SuppressKeyPress = true; }
                 else if (e.Control && e.KeyCode == Keys.C && box.SelectionLength == 0) CopyResult();
             };
             // 锁定后翻译框常驻：点别处不关闭，只能点 ✕ 或按 Esc 关闭
@@ -2079,32 +2104,42 @@ namespace HuaciTranslator
         {
             string err = null;
             if (cfg.Silent || cfg.Hotkey.Length == 0) hotkey.Unregister(); else err = hotkey.Register(cfg.Hotkey);
-            string err2 = null;
-            if (cfg.Silent || cfg.SpeakHotkey.Length == 0) speakKey.Unregister(); else err2 = speakKey.Register(cfg.SpeakHotkey);
-            if (err2 != null) err2 = err2.Replace("热键", "朗读快捷键");
-            return err == null ? err2 : err2 == null ? err : err + "\n" + err2;
+            speakKeyOn = false;
+            speakKeySpec = null;
+            UpdateSpeakKey();
+            return err;
         }
 
-        // 朗读快捷键：有翻译框就读框里的单词（英式、美式依次各读一遍），没有就读当前选中的英文
-        async void OnSpeakHotkey(object sender, EventArgs e)
+        // 朗读快捷键只在“有音标的翻译框”开着时占用，框关掉就还给其他软件
+        bool speakKeyOn, speakKeyWarned;
+        string speakKeySpec;
+        void UpdateSpeakKey()
+        {
+            bool want = !cfg.Silent && cfg.SpeakHotkey.Length > 0 && current != null && !current.IsGone && current.SpeakText != null;
+            if (want && (!speakKeyOn || speakKeySpec != cfg.SpeakHotkey))
+            {
+                string err = speakKey.Register(cfg.SpeakHotkey);
+                speakKeyOn = err == null;
+                speakKeySpec = cfg.SpeakHotkey;
+                if (err != null && !speakKeyWarned)
+                {
+                    speakKeyWarned = true;
+                    tray.ShowBalloonTip(5000, "划词翻译", err.Replace("热键", "朗读快捷键"), ToolTipIcon.Warning);
+                }
+            }
+            else if (!want && speakKeyOn)
+            {
+                speakKey.Unregister();
+                speakKeyOn = false;
+            }
+        }
+
+        // 朗读快捷键：读翻译框里的单词，英式、美式依次各读一遍
+        void OnSpeakHotkey(object sender, EventArgs e)
         {
             if (cfg.Silent) return;
             if (current != null && !current.IsGone && current.SpeakText != null)
-            {
                 Speaker.Speak(current.SpeakText, current.SpeakOrder);
-                return;
-            }
-            if (busy) return;
-            busy = true;
-            try
-            {
-                string t = await SelectionGrabber.GrabAsync();
-                t = t == null ? "" : t.Trim();
-                if (t.Length == 0 || t.Length > 500 || Translator.ToEnglish(t) || Translator.IsMalay(t)) return;
-                Speaker.Speak(t, Phonetics.Eligible(t) ? new int[] { 1, 2 } : new int[] { 2 });
-            }
-            catch (Exception ex) { Log.Error("朗读", ex); }
-            finally { busy = false; }
         }
 
         void SetLock(bool on, Point? at)
@@ -2253,6 +2288,7 @@ namespace HuaciTranslator
                 p.SpeakText = src;
                 p.SpeakHint = "点击朗读" + (cfg.SpeakHotkey.Length > 0 ? "；按 " + cfg.SpeakHotkey + " 英式、美式依次读一遍" : "");
                 p.SpeakRequested += delegate(int type) { Speaker.Speak(src, type); };
+                p.SpeakAllRequested += delegate { Speaker.Speak(src, p.SpeakOrder); };
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     string[] ph = null;
@@ -2262,6 +2298,8 @@ namespace HuaciTranslator
             }
             if (useLock) p.ShowFixed(lockPt); else p.ShowAt(at);
             if (old != null && !old.IsGone) old.Close();   // 新框显示后再关旧框
+            p.FormClosed += delegate { UpdateSpeakKey(); };
+            UpdateSpeakKey();
 
             if (text.Length == 0)
             {

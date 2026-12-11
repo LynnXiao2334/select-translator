@@ -29,7 +29,7 @@
 
 - 右上角：切换引擎、复制译文、关闭。
 - 音标行（英文单词或 3 个词以内的短语）：显示 `英 /ˈlaɪbrəri/` 和 `美 /ˈlaɪbreri/`，点哪个就播放英式或美式真人发音。音标和发音来自有道词典的免费接口，第一次播放某个词要联网下载，之后有缓存；连不上时改用 Windows 自带的英文语音朗读。
-- **朗读快捷键 `Ctrl+Alt+S`**：翻译框开着时，把框里的单词按英式、美式依次各读一遍；没有翻译框时，直接朗读当前选中的英文（单词/短语用真人发音，整句用 Windows 语音）。可在 `config.ini` 的 `speak_hotkey` 里修改。
+- **朗读快捷键 `F3`**：只在有音标的翻译框开着时生效，把框里的单词按英式、美式依次各读一遍；翻译框关掉后 F3 还给其他软件。翻译框有焦点时（没锁定的弹窗刚弹出来时）按**空格**也行。可在 `config.ini` 的 `speak_hotkey` 里修改；联想等笔记本如果 F3 默认是功能键，需要按 `Fn+F3`，或者换一个键。
 - 译文可以直接用鼠标选中一部分复制。
 - 按 `Esc` 或点弹窗外面就关闭。
 
@@ -66,7 +66,7 @@
 | `max_chars` | 4000 | 单次最多翻译字数，防止误选整篇 |
 | `word_mode` | 1 | 单个英文单词显示词典释义 |
 | `phonetic` | 1 | 英文单词/短语显示英美音标和发音按钮 |
-| `speak_hotkey` | Ctrl+Alt+S | 朗读快捷键，留空则不用 |
+| `speak_hotkey` | F3 | 朗读快捷键（只在翻译框开着时生效），留空则不用 |
 | `font_size` | 11 | 浮窗字号 |
 
 ## 常见问题
@@ -122,7 +122,7 @@ About cost: DeepSeek and Qwen charge by usage. With the `deepseek-flash` model a
 
 - Top right: switch engine, copy the translation, close.
 - Phonetics row (English words or phrases of up to 3 words): shows `英 /ˈlaɪbrəri/` (UK) and `美 /ˈlaɪbreri/` (US). Click one to play a recorded UK or US pronunciation. Phonetics and audio come from Youdao Dictionary's free endpoint; each word is downloaded once and then cached. If Youdao can't be reached, the built-in Windows English voice reads it instead.
-- **Speak shortcut `Ctrl+Alt+S`**: with a popup open, reads its word in UK then US pronunciation. With no popup, reads the currently selected English (recorded audio for words and phrases, the Windows voice for whole sentences). Change it with `speak_hotkey` in `config.ini`.
+- **Speak shortcut `F3`**: works only while a popup with phonetics is open, and reads its word in UK then US pronunciation. When the popup closes, F3 goes back to other apps. While the popup has focus (an unlocked popup right after it appears), **Space** works too. Change it with `speak_hotkey` in `config.ini`. On laptops where F3 is a media key by default, press `Fn+F3` or pick another key.
 - You can select part of the translation with the mouse and copy it.
 - Press `Esc` or click outside the popup to close it.
 
@@ -159,7 +159,7 @@ Created on first run, in the same folder as the exe.
 | `max_chars` | 4000 | Maximum characters per translation, so a huge accidental selection doesn't waste credit |
 | `word_mode` | 1 | Dictionary entry for single English words |
 | `phonetic` | 1 | UK/US phonetics and pronunciation buttons for English words and phrases |
-| `speak_hotkey` | Ctrl+Alt+S | Speak shortcut; leave empty to turn it off |
+| `speak_hotkey` | F3 | Speak shortcut, active only while a popup is open; leave empty to turn it off |
 | `font_size` | 11 | Popup font size |
 
 ## FAQ
