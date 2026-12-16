@@ -1,4 +1,4 @@
-# 划词翻译 使用说明 / User Guide（v0.3）
+# 划词翻译 使用说明 / User Guide（v1.0）
 
 **中文** | [English](#english)
 

@@ -1,5 +1,6 @@
-// 划词翻译 HuaciTranslator v0.3
+// 划词翻译 HuaciTranslator v1.0
 // 选中文字 -> 点浮动“译”按钮 或 按热键 -> 谷歌 / DeepSeek / 千问 中英互译 -> 鼠标旁浮窗显示
+// v1.0：首个公开发布版（音标与发音、通义千问、静默模式、框选翻译 / 截图识字，MIT 许可证）
 // v0.3：修复偶发闪退（剪贴板只备份安全格式；全局错误兜底 + error.log；崩溃后自动重启；鼠标监听定期重挂）
 // 只用 .NET Framework 4.x 自带的库，用 Windows 自带的 csc.exe 编译（C# 5 语法）。
 
@@ -22,7 +23,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("HuaciTranslator")]
-[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
 namespace HuaciTranslator
 {
@@ -111,7 +112,7 @@ namespace HuaciTranslator
                     FileInfo fi = new FileInfo(FilePath);
                     if (fi.Exists && fi.Length > 512 * 1024) fi.Delete();
                     File.AppendAllText(FilePath,
-                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + where + "] v0.3\r\n" +
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + where + "] v1.0\r\n" +
                         (ex == null ? "(未知错误)" : ex.ToString()) + "\r\n\r\n", new UTF8Encoding(false));
                 }
             }
