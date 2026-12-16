@@ -12,11 +12,23 @@ if not exist "%CSC%" (
   exit /b 1
 )
 
+rem 框选翻译用到 Windows 自带的文字识别（OCR），需要引用系统里的 WinRT 元数据
+for %%I in ("%CSC%") do set "FW=%%~dpI"
+set "WM=%WINDIR%\System32\WinMetadata"
+if not exist "%WM%\Windows.Media.winmd" (
+  echo [错误] 没找到 %WM%\Windows.Media.winmd，框选翻译需要 Windows 10 或更新的系统。
+  pause
+  exit /b 1
+)
+
 taskkill /im HuaciTranslator.exe /f >nul 2>&1
 
 echo 正在编译……
 "%CSC%" /nologo /target:winexe /optimize+ /codepage:65001 /out:HuaciTranslator.exe ^
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll ^
+  /r:"%FW%System.Runtime.dll" /r:"%FW%System.Runtime.WindowsRuntime.dll" ^
+  /r:"%WM%\Windows.Foundation.winmd" /r:"%WM%\Windows.Globalization.winmd" /r:"%WM%\Windows.Graphics.winmd" ^
+  /r:"%WM%\Windows.Media.winmd" /r:"%WM%\Windows.Security.winmd" /r:"%WM%\Windows.Storage.winmd" ^
   HuaciTranslator.cs
 if errorlevel 1 (
   echo.

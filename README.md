@@ -33,6 +33,32 @@
 - 译文可以直接用鼠标选中一部分复制。
 - 按 `Esc` 或点弹窗外面就关闭。
 
+## 框选翻译（截图识字）
+
+图片、扫描版 PDF、视频字幕、软件界面这类**选不中的文字**，可以框选一块区域来翻译：
+
+1. 按 `Alt+Q`（或右键托盘图标 →「框选翻译（截图识字）」），所有屏幕变暗。
+2. 按住鼠标左键拖一个框，松开。按 `Esc` 或右键取消。
+3. 框里的文字用 **Windows 自带的文字识别（OCR）** 认出来，再翻译，**译文直接盖在原文的位置上**：表格、PPT、双栏这些排版都保持原样，每个单元格、标题、段落换成中文，底色、文字颜色和粗体也跟原文一致。
+
+译文图下面有一个小工具条：
+
+| 操作 | 作用 |
+|---|---|
+| 按住**空格** / 点「看原文」 | 临时看原文，松开（再点）回到译文 |
+| 复制译文 | 按块复制全部译文（每个单元格、标题一行） |
+| 文字版 | 改用普通翻译框显示整段文字 |
+| 按住译文图拖动 | 挪开，看后面被挡住的内容 |
+| `Esc`、右键或 × | 关闭 |
+
+- 只框了一个单词或一小段时，直接用普通翻译框（有音标和词典释义）。
+- 识别在本机完成，不联网、不收费，一般不到半秒；翻译走你选的引擎（谷歌一次请求翻完所有单元格）。
+- 支持英文和简体中文（需要系统装有对应的语言包，Win10/11 中文版一般都有）；中英混排也能认。已经是中文的单元格、纯数字和缩写保持原样。
+- 字很小、很模糊、艺术字时可能认错。框选时把框画得紧一点、或先把页面放大，效果更好。
+- 译文图是一张“静态截图”，原网页滚动了它不会跟着动，需要重新框选。
+- 想要以前那种“翻译框里显示整段文字”，在 `config.ini` 里设 `region_mode = popup`。
+- 快捷键可在 `config.ini` 的 `region_hotkey` 里修改；静默模式下也会暂停。
+
 ## 托盘菜单
 
 | 菜单项 | 作用 |
@@ -40,6 +66,7 @@
 | 静默模式（暂停划词翻译） | 勾上后划词不弹“译”按钮、不自动翻译，热键也暂停，托盘图标变橙色；再点一次恢复（绿色）。也可以直接**双击托盘图标**切换。会记住，重启后保持 |
 | 翻译引擎 | 谷歌（免费）/ AI 翻译（DeepSeek 或千问，需要 Key）；「AI 优先级」选填了多个 Key 时用哪个 |
 | 选中文字后显示“译”按钮 | 开 / 关浮动按钮 |
+| 框选翻译（截图识字） | 拖框选一块屏幕区域，识别其中的文字再翻译（快捷键 `Alt+Q`） |
 | 翻译剪贴板里的文字 | 某些软件取不到选中内容时，先手动 Ctrl+C，再点这里 |
 | 编辑配置 | 打开 config.ini |
 | 重新加载配置 | 改了热键或 Key 后点一下 |
@@ -67,6 +94,8 @@
 | `word_mode` | 1 | 单个英文单词显示词典释义 |
 | `phonetic` | 1 | 英文单词/短语显示英美音标和发音按钮 |
 | `speak_hotkey` | F3 | 朗读快捷键（只在翻译框开着时生效），留空则不用 |
+| `region_hotkey` | Alt+Q | 框选翻译快捷键，留空则不用（Alt+Q 会占用 Office 里的“搜索”，可改成 `Alt+W`、``Alt+` `` 等） |
+| `region_mode` | overlay | 框选翻译的显示方式：`overlay` 译文原地盖在原文上，`popup` 显示在翻译框里 |
 | `font_size` | 11 | 浮窗字号 |
 
 ## 常见问题
@@ -126,6 +155,32 @@ About cost: DeepSeek and Qwen charge by usage. With the `deepseek-flash` model a
 - You can select part of the translation with the mouse and copy it.
 - Press `Esc` or click outside the popup to close it.
 
+## Region translation (OCR)
+
+For text you can't select, such as images, scanned PDFs, video subtitles or app interfaces, you can drag a box over it:
+
+1. Press `Alt+Q` (or right-click the tray icon → 「框选翻译（截图识字）」). All screens dim.
+2. Drag a box with the left mouse button and release. Press `Esc` or right-click to cancel.
+3. The text inside is read with **Windows' built-in OCR**, translated, and **drawn back over the original in place**. Tables, slides and multi-column layouts keep their layout: each cell, heading and paragraph is replaced by its translation, matching the background, text color and bold.
+
+A small toolbar sits under the translated image:
+
+| Action | What it does |
+|---|---|
+| Hold **Space** / click 「看原文」 | Show the original; release (or click again) for the translation |
+| 复制译文 (Copy translation) | Copy all translations, one line per cell or heading |
+| 文字版 (Text version) | Show the whole text in the normal popup instead |
+| Drag the image | Move it aside to see what is behind |
+| `Esc`, right-click or × | Close |
+
+- If you box a single word or a short phrase, the normal popup is used (with phonetics and dictionary meanings).
+- Recognition runs on your PC: no internet, no cost, usually under half a second. Translation uses your chosen engine (Google translates all cells in one request).
+- Reads English and Simplified Chinese (the matching Windows language packs must be installed; Chinese editions of Windows 10/11 usually have both). Mixed Chinese and English works. Cells that are already Chinese, numbers and acronyms are left as they are.
+- Very small, blurry or decorative text may be misread. A tighter box, or zooming the page first, helps.
+- The translated image is a static snapshot: if the page scrolls, box it again.
+- To get the old "whole text in a popup" behaviour, set `region_mode = popup` in `config.ini`.
+- Change the shortcut with `region_hotkey` in `config.ini`. It pauses in silent mode too.
+
 ## Tray menu
 
 | Item | What it does |
@@ -133,6 +188,7 @@ About cost: DeepSeek and Qwen charge by usage. With the `deepseek-flash` model a
 | 静默模式 (Silent mode) | Pauses the app: no "译" button, no auto-translate, hotkey released. The tray icon turns orange; click again to resume (green). Double-clicking the tray icon toggles it too. Remembered across restarts |
 | 翻译引擎 (Engine) | Google (free) / AI (DeepSeek or Qwen, needs a key); "AI 优先级" picks which AI to use when both keys are set |
 | 选中文字后显示“译”按钮 (Show button after selecting) | Turn the floating button on or off |
+| 框选翻译（截图识字） (Region translation) | Drag a box over part of the screen; its text is recognized and translated (`Alt+Q`) |
 | 翻译剪贴板里的文字 (Translate clipboard) | For apps where grabbing the selection fails: press Ctrl+C yourself, then click this |
 | 编辑配置 (Edit settings) | Opens config.ini |
 | 重新加载配置 (Reload settings) | Click after changing the hotkey or key |
@@ -160,6 +216,8 @@ Created on first run, in the same folder as the exe.
 | `word_mode` | 1 | Dictionary entry for single English words |
 | `phonetic` | 1 | UK/US phonetics and pronunciation buttons for English words and phrases |
 | `speak_hotkey` | F3 | Speak shortcut, active only while a popup is open; leave empty to turn it off |
+| `region_hotkey` | Alt+Q | Region translation shortcut; leave empty to turn it off (Alt+Q takes over Office's Search shortcut; `Alt+W` or ``Alt+` `` also work) |
+| `region_mode` | overlay | How region translation is shown: `overlay` draws it over the original, `popup` uses the translation popup |
 | `font_size` | 11 | Popup font size |
 
 ## FAQ

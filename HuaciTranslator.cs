@@ -127,6 +127,8 @@ namespace HuaciTranslator
         public string Model = "deepseek-flash";
         public string Hotkey = "Ctrl+Alt+T";
         public string SpeakHotkey = "F3";           // 朗读快捷键（只在翻译框打开时生效）
+        public string RegionHotkey = "Alt+Q";  // 框选翻译快捷键
+        public bool RegionOverlay = true;           // 框选翻译：true = 译文原地盖在截图上；false = 显示在翻译框里
         public string Engine = "google";        // google | ai（用优先级最高、已填 Key 的 AI）
         public string QwenKey = "";
         public string QwenBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1";
@@ -192,6 +194,8 @@ namespace HuaciTranslator
                         case "model": if (v.Length > 0) c.Model = v; break;
                         case "hotkey": c.Hotkey = v; break;
                         case "speak_hotkey": c.SpeakHotkey = v; break;
+                        case "region_hotkey": c.RegionHotkey = v; break;
+                        case "region_mode": c.RegionOverlay = v.ToLowerInvariant() != "popup"; break;
                         case "engine": c.Engine = v.ToLowerInvariant().StartsWith("google") || v.Length == 0 ? "google" : "ai"; break;
                         case "qwen_api_key": c.QwenKey = v; break;
                         case "qwen_base_url": if (v.Length > 0) c.QwenBaseUrl = v.TrimEnd('/'); break;
@@ -281,6 +285,12 @@ namespace HuaciTranslator
                 "\r\n" +
                 "# 朗读快捷键（留空则不用）：只在翻译框打开、且有音标时生效，英式、美式依次各读一遍。翻译框有焦点时按空格也行\r\n" +
                 "speak_hotkey = F3\r\n" +
+                "\r\n" +
+                "# 框选翻译快捷键（留空则不用）：按下后拖框选一块屏幕区域，识别其中的文字再翻译\r\n" +
+                "# 默认 Alt+Q 会占用 Office 里 Alt+Q（搜索）的功能；不想要可以改成 Alt+W、Alt+` 或 Ctrl+Alt+R 等\r\n" +
+                "region_hotkey = Alt+Q\r\n" +
+                "# 框选翻译的显示方式：overlay = 译文直接盖在原文位置上（保留表格等排版）；popup = 显示在翻译框里\r\n" +
+                "region_mode = overlay\r\n" +
                 "\r\n" +
                 "# 谷歌连不上时，自动改用 AI（需要至少填了一个 AI 的 Key）\r\n" +
                 "fallback = 1\r\n" +
@@ -414,6 +424,13 @@ namespace HuaciTranslator
         }
 
         static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        // 用 Alt+某键 做热键时：那个键被本程序拿走了，前台软件只看到“按下 Alt 又松开”，会以为要打开菜单栏
+        //（记事本、Word 会亮出菜单，下一个按键就被菜单吃掉）。趁 Alt 还按着补发一个没有用处的按键，就不会这样了
+        public static void MaskAltRelease()
+        {
+            if (Down(0x12) && !Down(0x11)) { keybd_event(0xE8, 0, 0, UIntPtr.Zero); keybd_event(0xE8, 0, KEYUP, UIntPtr.Zero); }
+        }
 
         static bool AnyModifierDown()
         {
@@ -612,6 +629,9 @@ namespace HuaciTranslator
             JavaScriptSerializer js = new JavaScriptSerializer();
             string tl = toEnglish ? "en" : "zh-CN";
             string sl = malay ? "ms" : "auto";
+            // 译成中文、但原文里夹着中文（框选截图时很常见）：自动识别会判成“已经是中文”而原样返回，所以指定源语言为英文
+            if (!toEnglish && !malay)
+                foreach (char ch in text) if (IsCjk(ch)) { sl = "en"; break; }
             StringBuilder all = new StringBuilder();
             List<string> chunks = Chunk(text, 1800);
             for (int ci = 0; ci < chunks.Count; ci++)
@@ -713,6 +733,76 @@ namespace HuaciTranslator
             return "连不上谷歌翻译。国内网络一般要开代理（并开启“系统代理”）才能用，或者换用 AI 翻译（在配置里填 DeepSeek 或千问的 Key）。";
         }
 
+        // ---------- 一次翻译多段（框选翻译用：每个表格单元格、标题各是一段）。失败返回 null 并给出 error
+        public static string[] TranslateList(Config cfg, string engine, List<string> items, bool toEnglish, bool malay, out string error)
+        {
+            error = null;
+            try
+            {
+                if (engine == "deepseek" || engine == "qwen") return ChatList(cfg, engine, items, toEnglish, malay);
+                return GoogleList(items, toEnglish, malay);
+            }
+            catch (WebException ex) { error = engine == "google" ? DescribeGoogleError(ex) : DescribeAiError(engine, ex); }
+            catch (Exception ex) { error = "出错了：" + ex.Message; }
+            return null;
+        }
+
+        static string Collect(Action<Job> run)
+        {
+            StringBuilder sb = new StringBuilder();
+            Job j = new Job();
+            j.OnDelta = delegate(string d) { sb.Append(d); };
+            j.OnDone = delegate { };
+            j.OnError = delegate(string e) { throw new Exception(e); };
+            j.Cancelled = delegate { return false; };
+            run(j);
+            return sb.ToString();
+        }
+
+        static string[] GoogleList(List<string> items, bool toEnglish, bool malay)
+        {
+            // 每段一行，一次发出去；谷歌会保留换行，按行拆回来
+            string all = Collect(delegate(Job j) { Google(string.Join("\n", items.ToArray()), toEnglish, malay, false, j); });
+            string[] parts = all.Replace("\r", "").Split('\n');
+            if (parts.Length == items.Count)
+            {
+                for (int i = 0; i < parts.Length; i++) parts[i] = parts[i].Trim();
+                return parts;
+            }
+            // 行数对不上就一段一段翻
+            string[] res = new string[items.Count];
+            for (int i = 0; i < items.Count; i++)
+            {
+                string one = items[i];
+                res[i] = Collect(delegate(Job j) { Google(one, toEnglish, malay, false, j); }).Replace("\n", " ").Trim();
+            }
+            return res;
+        }
+
+        static string[] ChatList(Config cfg, string engine, List<string> items, bool toEnglish, bool malay)
+        {
+            string system = toEnglish
+                ? "You are a professional translator. Each input line is a separate piece of text taken from a screenshot (a table cell, heading or paragraph) and starts with its number, like \"3. \". Translate every line into natural, concise English. Output exactly one line per input line, in the same order, each starting with the same number and \". \". Never merge, split or skip lines. Output nothing else."
+                : "你是专业翻译。输入的每一行是从截图里识别出的一段独立文字（表格单元格、标题或段落），行首有编号，例如“3. ”。" +
+                  (malay ? "原文是马来语（可能夹杂英文）。" : "") +
+                  "把每一行翻译成自然、简洁的简体中文。输出的行数必须和输入相同、顺序相同，每行以相同的编号和“. ”开头。不要合并、拆分或跳过任何一行，专有名词和缩写保持原样，不要输出其他内容。";
+            StringBuilder input = new StringBuilder();
+            for (int i = 0; i < items.Count; i++) input.Append(i + 1).Append(". ").Append(items[i].Replace("\n", " ")).Append('\n');
+            string all = Collect(delegate(Job j) { ChatWith(cfg, engine, system, input.ToString(), j); });
+            string[] res = new string[items.Count];
+            foreach (string raw in all.Replace("\r", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                int k = 0;
+                while (k < line.Length && char.IsDigit(line[k])) k++;
+                if (k == 0 || k >= line.Length || ".．、:：)）".IndexOf(line[k]) < 0) continue;
+                int n;
+                if (!int.TryParse(line.Substring(0, k), out n) || n < 1 || n > items.Count) continue;
+                res[n - 1] = line.Substring(k + 1).Trim();
+            }
+            return res;
+        }
+
         // ---------- AI 翻译：DeepSeek / 千问（都是 OpenAI 兼容接口，流式）
         static string SystemPrompt(bool toEnglish, bool malay, bool wordMode)
         {
@@ -728,6 +818,11 @@ namespace HuaciTranslator
         }
 
         static void Chat(Config cfg, string engine, string text, bool toEnglish, bool malay, bool wordMode, Job job)
+        {
+            ChatWith(cfg, engine, SystemPrompt(toEnglish, malay, wordMode), text, job);
+        }
+
+        static void ChatWith(Config cfg, string engine, string system, string text, Job job)
         {
             bool qwen = engine == "qwen";
             JavaScriptSerializer js = new JavaScriptSerializer();
@@ -746,7 +841,7 @@ namespace HuaciTranslator
                 thinking["type"] = "disabled";  // 翻译不需要思考模式，关掉更快更省
                 body["thinking"] = thinking;
             }
-            body["messages"] = new object[] { Msg("system", SystemPrompt(toEnglish, malay, wordMode)), Msg("user", text) };
+            body["messages"] = new object[] { Msg("system", system), Msg("user", text) };
             byte[] payload = Encoding.UTF8.GetBytes(js.Serialize(body));
 
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create((qwen ? cfg.QwenBaseUrl : cfg.BaseUrl) + "/chat/completions");
@@ -1942,12 +2037,1151 @@ namespace HuaciTranslator
         }
     }
 
+    // ---------------------------------------------------------------- 框选翻译：拖框选区域
+    // 每个显示器盖一层“截图 + 半透明遮罩”，在任意一个屏幕上拖框，松手后把框内的截图交给 OCR
+    class RegionPicker : Form
+    {
+        static readonly List<RegionPicker> all = new List<RegionPicker>();
+        static Action<Bitmap, Rectangle> onDone;
+        static bool finished;
+
+        readonly Bitmap shot;          // 这块屏幕的截图
+        readonly Rectangle screen;     // 这块屏幕在虚拟桌面上的位置（物理像素）
+        readonly float sc;
+        Point start;
+        Rectangle sel;
+        bool dragging;
+
+        public static bool Active { get { return all.Count > 0; } }
+        Rectangle ScreenRect { get { return screen; } }
+
+        // done(截图, 选区在桌面上的位置)；取消时 done(null, Rectangle.Empty)
+        public static void Pick(Action<Bitmap, Rectangle> done)
+        {
+            if (Active) return;
+            onDone = done;
+            finished = false;
+            List<KeyValuePair<Rectangle, Bitmap>> shots = new List<KeyValuePair<Rectangle, Bitmap>>();
+            foreach (Screen scr in Screen.AllScreens)   // 先把所有屏幕截下来，再盖遮罩
+            {
+                Rectangle b = scr.Bounds;
+                Bitmap bmp = new Bitmap(b.Width, b.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+                shots.Add(new KeyValuePair<Rectangle, Bitmap>(b, bmp));
+            }
+            foreach (KeyValuePair<Rectangle, Bitmap> kv in shots)
+            {
+                RegionPicker f = new RegionPicker(kv.Key, kv.Value);
+                all.Add(f);
+                f.Show();
+            }
+            // 鼠标所在屏幕的遮罩拿焦点，这样按 Esc 能取消
+            foreach (RegionPicker f in all)
+                if (f.ScreenRect.Contains(Cursor.Position)) { Win.SetForegroundWindow(f.Handle); f.Activate(); }
+        }
+
+        static void Finish(Bitmap crop, Rectangle where)
+        {
+            if (finished) return;
+            finished = true;
+            Action<Bitmap, Rectangle> cb = onDone;
+            onDone = null;
+            foreach (RegionPicker f in all.ToArray()) f.Close();
+            all.Clear();
+            if (cb != null) cb(crop, where);
+        }
+
+        RegionPicker(Rectangle screenBounds, Bitmap screenShot)
+        {
+            screen = screenBounds;
+            shot = screenShot;
+            sc = Win.ScaleAt(new Point(screen.Left + screen.Width / 2, screen.Top + screen.Height / 2));
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            Cursor = Cursors.Cross;
+            Bounds = screen;
+            KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Finish(null, Rectangle.Empty); };
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80; /*WS_EX_TOOLWINDOW*/ return cp; }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // 不同缩放的屏幕上，窗体位置以物理像素为准，不让系统自动缩放
+            Win.SetWindowPos(Handle, new IntPtr(-1) /*TOPMOST*/, screen.Left, screen.Top, screen.Width, screen.Height, 0x0010 /*NOACTIVATE*/);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x02E0) { m.Result = IntPtr.Zero; return; }   // WM_DPICHANGED：忽略，保持铺满本屏
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right) { Finish(null, Rectangle.Empty); return; }
+            if (e.Button != MouseButtons.Left) return;
+            dragging = true;
+            start = e.Location;
+            sel = new Rectangle(start, Size.Empty);
+            Invalidate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (!dragging) return;
+            int x1 = Math.Max(0, Math.Min(ClientSize.Width, e.X)), y1 = Math.Max(0, Math.Min(ClientSize.Height, e.Y));
+            sel = Rectangle.FromLTRB(Math.Min(start.X, x1), Math.Min(start.Y, y1), Math.Max(start.X, x1), Math.Max(start.Y, y1));
+            Invalidate();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || !dragging) return;
+            dragging = false;
+            if (sel.Width < 8 || sel.Height < 8) { sel = Rectangle.Empty; Invalidate(); return; }   // 只是点了一下，继续等拖框
+            Rectangle r = Rectangle.Intersect(sel, new Rectangle(Point.Empty, shot.Size));
+            Bitmap crop = shot.Clone(r, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            Finish(crop, new Rectangle(screen.Left + r.Left, screen.Top + r.Top, r.Width, r.Height));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.DrawImage(shot, new Rectangle(0, 0, shot.Width, shot.Height));
+            using (Region dim = new Region(ClientRectangle))
+            using (SolidBrush shade = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
+            {
+                if (sel.Width > 0 && sel.Height > 0) dim.Exclude(sel);
+                g.FillRegion(shade, dim);
+            }
+            if (sel.Width > 0 && sel.Height > 0)
+            {
+                using (Pen pen = new Pen(Color.FromArgb(37, 99, 235), Math.Max(2f, 2f * sc)))
+                    g.DrawRectangle(pen, sel);
+                using (Font f = Win.UiFont(9f, sc, FontStyle.Regular))
+                {
+                    string size = sel.Width + " × " + sel.Height;
+                    int ty = sel.Top - f.Height - (int)(6 * sc);
+                    if (ty < 0) ty = sel.Bottom + (int)(4 * sc);
+                    TextRenderer.DrawText(g, size, f, new Point(sel.Left, ty), Color.White);
+                }
+            }
+            else
+            {
+                using (Font f = Win.UiFont(12f, sc, FontStyle.Regular))
+                {
+                    string hint = "拖动鼠标，框选要翻译的区域     Esc 或右键取消";
+                    Size ts = TextRenderer.MeasureText(hint, f);
+                    Rectangle box = new Rectangle((ClientSize.Width - ts.Width) / 2 - (int)(16 * sc), (int)(40 * sc), ts.Width + (int)(32 * sc), ts.Height + (int)(16 * sc));
+                    using (GraphicsPath gp = Win.RoundRect(box, 8 * sc))
+                    using (SolidBrush bg = new SolidBrush(Color.FromArgb(220, 32, 33, 36)))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.FillPath(bg, gp);
+                    }
+                    TextRenderer.DrawText(g, hint, f, box, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                }
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            shot.Dispose();
+            all.Remove(this);
+            base.OnFormClosed(e);
+            if (all.Count == 0 && !finished) Finish(null, Rectangle.Empty);   // 被别的方式关掉时也要回调
+        }
+    }
+
+    // ---------------------------------------------------------------- 框选翻译：Windows 自带 OCR
+    static class ScreenOcr
+    {
+        public class OWord { public string Text; public RectangleF R; }
+        public class Line
+        {
+            public List<OWord> Words = new List<OWord>();
+            public string Text;
+            public float Left, Top, Right, Bottom;
+            public float Size;   // 估计的字高（从上伸部到下伸部），和这一行碰巧有哪些字母无关
+            public float H { get { return Bottom - Top; } }
+        }
+        public class Block
+        {
+            public List<Line> Lines = new List<Line>();
+            public string Text;      // 原文（多行已接成一段）
+            public Rectangle Rect;   // 在截图里的位置
+            public bool Translate;   // 需要翻译（已经是目标语言、纯数字的块不翻）
+            public string Trans;     // 译文
+        }
+
+        // 等待 WinRT 的异步操作（不依赖只在 Windows SDK 里才有的 Windows.winmd）
+        static Task<T> Await<T>(Windows.Foundation.IAsyncOperation<T> op)
+        {
+            TaskCompletionSource<T> tcs = new TaskCompletionSource<T>();
+            op.Completed = delegate(Windows.Foundation.IAsyncOperation<T> o, Windows.Foundation.AsyncStatus st)
+            {
+                if (st == Windows.Foundation.AsyncStatus.Completed) tcs.TrySetResult(o.GetResults());
+                else if (st == Windows.Foundation.AsyncStatus.Error) tcs.TrySetException(o.ErrorCode);
+                else tcs.TrySetCanceled();
+            };
+            return tcs.Task;
+        }
+
+        static Windows.Media.Ocr.OcrEngine Engine(string lang)
+        {
+            try { return Windows.Media.Ocr.OcrEngine.TryCreateFromLanguage(new Windows.Globalization.Language(lang)); }
+            catch { return null; }
+        }
+
+        public static bool IsCjk(char ch)
+        {
+            return (ch >= '一' && ch <= '鿿') || (ch >= '㐀' && ch <= '䶿') || (ch >= '　' && ch <= '〿') || (ch >= '＀' && ch <= '￯');
+        }
+
+        // 中文行：有汉字，且不是“英文里夹了一个认错的汉字”
+        static bool IsZhLine(string t)
+        {
+            int cjk = CountCjk(t), latin = 0;
+            foreach (char ch in t) if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) latin++;
+            return cjk > 0 && (latin == 0 || (cjk >= 2 && cjk * 3 >= latin));
+        }
+
+        static int CountCjk(string t)
+        {
+            int n = 0;
+            foreach (char ch in t) if (ch >= '一' && ch <= '鿿') n++;
+            return n;
+        }
+
+        // 在后台线程调用。返回识别出的文字（已整理成段落），没有文字返回空串
+        public static string Recognize(Bitmap src)
+        {
+            return Layout(Analyze(src));
+        }
+
+        // 在后台线程调用。返回识别出的行（坐标是截图里的像素），表格的不同列会拆成不同的行
+        public static List<Line> Analyze(Bitmap src)
+        {
+            Windows.Media.Ocr.OcrEngine zh = Engine("zh-Hans-CN"), en = Engine("en-US");
+            if (zh == null && en == null)
+            {
+                Windows.Media.Ocr.OcrEngine any = Windows.Media.Ocr.OcrEngine.TryCreateFromUserProfileLanguages();
+                if (any == null) throw new Exception("这台电脑没有安装可用的 Windows 文字识别语言包（设置 → 时间和语言 → 语言 里添加英语或中文）。");
+                en = any;
+            }
+            int k;
+            Pix pix = new Pix(src);
+            using (Bitmap bmp = Prepare(src, out k))
+            {
+                Windows.Graphics.Imaging.SoftwareBitmap sb = ToSoftwareBitmap(bmp);
+                List<Line> zhLines = zh != null ? Lines(Await(zh.RecognizeAsync(sb)).GetAwaiter().GetResult(), k, pix) : new List<Line>();
+                List<Line> enLines = en != null ? Lines(Await(en.RecognizeAsync(sb)).GetAwaiter().GetResult(), k, pix) : new List<Line>();
+                int zhCount = 0;
+                foreach (Line l in zhLines) if (IsZhLine(l.Text)) zhCount++;
+                // 没有中文：直接用英文识别器（认英文更准）
+                if (zhCount == 0) return MergeRows(enLines.Count > 0 ? enLines : zhLines, pix);
+                // 有中文：以中文识别器为准（它能认中英文），其中英文的行换成英文识别器认出的同一行
+                //（中文识别器读英文时偶尔会把字母认成一个汉字，比如 IT → 仃）
+                for (int i = 0; i < zhLines.Count; i++)
+                {
+                    Line l = zhLines[i];
+                    if (IsZhLine(l.Text)) continue;
+                    Line best = null; float bestOverlap = 0;
+                    foreach (Line e in enLines)
+                    {
+                        float ov = Math.Min(l.Bottom, e.Bottom) - Math.Max(l.Top, e.Top);
+                        float hov = Math.Min(l.Right, e.Right) - Math.Max(l.Left, e.Left);
+                        if (ov > 0.5f * Math.Min(l.H, e.H) && hov > 0 && ov > bestOverlap) { best = e; bestOverlap = ov; }
+                    }
+                    if (best != null && !IsZhLine(best.Text)) zhLines[i] = best;
+                }
+                return MergeRows(zhLines, pix);
+            }
+        }
+
+        // 屏幕上的字通常偏小，放大 2 倍识别更准
+        static Bitmap Prepare(Bitmap src, out int k)
+        {
+            int max = (int)Windows.Media.Ocr.OcrEngine.MaxImageDimension;
+            k = (src.Width * 2 <= max && src.Height * 2 <= max && (long)src.Width * src.Height <= 4000000L) ? 2 : 1;
+            int w = Math.Min(src.Width * k, max), h = Math.Min(src.Height * k, max);
+            Bitmap b = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(src, new Rectangle(0, 0, w, h));
+            }
+            return b;
+        }
+
+        static Windows.Graphics.Imaging.SoftwareBitmap ToSoftwareBitmap(Bitmap bmp)
+        {
+            System.Drawing.Imaging.BitmapData bd = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height),
+                System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            byte[] px = new byte[bd.Stride * bmp.Height];
+            Marshal.Copy(bd.Scan0, px, 0, px.Length);
+            bmp.UnlockBits(bd);
+            return Windows.Graphics.Imaging.SoftwareBitmap.CreateCopyFromBuffer(
+                Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(px),
+                Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, bmp.Width, bmp.Height,
+                Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied);
+        }
+
+        // OCR 的行 → 我们的行。同一行里词与词之间空得很开（表格的两列被认成一行）时拆开
+        // 截图的像素：用来判断两段文字之间的空隙里有没有东西（没认出来的字、代码块），还是真的空着（表格的两列）
+        class Pix
+        {
+            public readonly int[] P;
+            public readonly int W, H;
+
+            public Pix(Bitmap b)
+            {
+                W = b.Width; H = b.Height; P = new int[W * H];
+                System.Drawing.Imaging.BitmapData bd = b.LockBits(new Rectangle(0, 0, W, H), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                for (int y = 0; y < H; y++) Marshal.Copy(new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride), P, y * W, W);
+                b.UnlockBits(bd);
+            }
+
+            static int Lum(int c) { return (((c >> 16) & 255) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114) / 1000; }
+
+            // 这块区域里“有内容”的列占多少（和这块区域的主色差别明显的像素所在的列）
+            public float InkShare(float x0, float x1, float y0, float y1)
+            {
+                int xa = Math.Max(0, (int)Math.Ceiling(x0) + 1), xb = Math.Min(W, (int)Math.Floor(x1) - 1);
+                int ya = Math.Max(0, (int)Math.Ceiling(y0)), yb = Math.Min(H, (int)Math.Floor(y1));
+                if (xb - xa < 2 || yb - ya < 2) return 0;
+                List<int> lums = new List<int>();
+                for (int y = ya; y < yb; y += 2) for (int x = xa; x < xb; x += 2) lums.Add(Lum(P[y * W + x]));
+                lums.Sort();
+                int m = lums[lums.Count / 2], cols = 0;
+                for (int x = xa; x < xb; x++)
+                    for (int y = ya; y < yb; y++)
+                        if (Math.Abs(Lum(P[y * W + x]) - m) > 60) { cols++; break; }
+                return cols / (float)(xb - xa);
+            }
+        }
+
+        const string Bullets = "•●▪■◦·∙・。.-–—*‧○◆◇►▸";
+
+        // OCR 的行 → 我们的行。同一行里词与词之间空得很开、空隙里又没有别的东西（表格的两列被认成一行）时拆开
+        static List<Line> Lines(Windows.Media.Ocr.OcrResult r, int k, Pix pix)
+        {
+            List<Line> list = new List<Line>();
+            foreach (Windows.Media.Ocr.OcrLine ol in r.Lines)
+            {
+                List<OWord> ws = new List<OWord>();
+                float maxH = 0;
+                foreach (Windows.Media.Ocr.OcrWord w in ol.Words)
+                {
+                    if (string.IsNullOrEmpty(w.Text)) continue;
+                    OWord o = new OWord();
+                    o.Text = w.Text;
+                    o.R = new RectangleF((float)w.BoundingRect.X / k, (float)w.BoundingRect.Y / k, (float)w.BoundingRect.Width / k, (float)w.BoundingRect.Height / k);
+                    ws.Add(o);
+                    maxH = Math.Max(maxH, o.R.Height);
+                }
+                // 行首的项目符号（• · - 等，中文识别器常认成“。”）不算文字，免得译文把它盖掉
+                if (ws.Count >= 2 && ws[0].Text.Length == 1 && Bullets.IndexOf(ws[0].Text[0]) >= 0
+                    && ws[0].R.Height < 0.6f * maxH && ws[1].R.Left - ws[0].R.Right > 0.2f * maxH)
+                    ws.RemoveAt(0);
+                Line cur = null;
+                foreach (OWord o in ws)
+                {
+                    if (cur != null)
+                    {
+                        OWord prev = cur.Words[cur.Words.Count - 1];
+                        if (o.R.Left - prev.R.Right > 1.8f * maxH &&
+                            pix.InkShare(prev.R.Right, o.R.Left, Math.Min(prev.R.Top, o.R.Top), Math.Max(prev.R.Bottom, o.R.Bottom)) < 0.3f)
+                        { Finish(cur); list.Add(cur); cur = null; }
+                    }
+                    if (cur == null) cur = new Line();
+                    cur.Words.Add(o);
+                }
+                if (cur != null) { Finish(cur); list.Add(cur); }
+            }
+            return list;
+        }
+
+        // 同一行被 OCR 拆成了两段（中间有没认出来的东西，比如代码块）：接回成一行
+        static List<Line> MergeRows(List<Line> lines, Pix pix)
+        {
+            bool merged = true;
+            while (merged)
+            {
+                merged = false;
+                for (int i = 0; i < lines.Count && !merged; i++)
+                    for (int j = i + 1; j < lines.Count && !merged; j++)
+                    {
+                        Line a = lines[i], b = lines[j];
+                        float h = Math.Max(a.H, b.H);
+                        float vov = Math.Min(a.Bottom, b.Bottom) - Math.Max(a.Top, b.Top);
+                        if (vov < 0.6f * Math.Min(a.H, b.H)) continue;
+                        Line L = a.Left <= b.Left ? a : b, R = L == a ? b : a;
+                        float gap = R.Left - L.Right;
+                        if (gap < -0.2f * h) continue;
+                        bool join = gap <= 0.6f * h ||
+                            (gap <= 6f * h && pix.InkShare(L.Right, R.Left, Math.Max(a.Top, b.Top), Math.Min(a.Bottom, b.Bottom)) >= 0.3f);
+                        if (!join) continue;
+                        L.Words.AddRange(R.Words);
+                        L.Words.Sort(delegate(OWord x, OWord y) { return x.R.Left.CompareTo(y.R.Left); });
+                        Finish(L);
+                        lines[i] = L;
+                        lines.RemoveAt(j);
+                        merged = true;
+                    }
+            }
+            return lines;
+        }
+
+        static void Finish(Line l)
+        {
+            StringBuilder sb = new StringBuilder();
+            l.Left = l.Top = float.MaxValue; l.Right = l.Bottom = float.MinValue;
+            foreach (OWord w in l.Words)
+            {
+                // 行内的词：中文字之间不要空格，英文词之间留空格
+                if (sb.Length > 0 && !(IsCjk(sb[sb.Length - 1]) || IsCjk(w.Text[0]))) sb.Append(' ');
+                sb.Append(w.Text);
+                l.Left = Math.Min(l.Left, w.R.Left); l.Top = Math.Min(l.Top, w.R.Top);
+                l.Right = Math.Max(l.Right, w.R.Right); l.Bottom = Math.Max(l.Bottom, w.R.Bottom);
+            }
+            l.Text = sb.ToString().Trim();
+            List<float> est = new List<float>();
+            foreach (OWord w in l.Words) est.Add(w.R.Height / HeightShare(w.Text));
+            est.Sort();
+            l.Size = est.Count > 0 ? est[est.Count / 2] : l.H;
+        }
+
+        // 一个词的框占整个字高（上伸部顶到下伸部底）的大致比例：
+        // 有上伸部又有下伸部（如 Body）≈ 1；只有上伸部或大写、数字（如 Law、2021）≈ 0.78；
+        // 只有下伸部（如 gap）≈ 0.78；都没有（如 scams）≈ 0.55；汉字 ≈ 0.95
+        static float HeightShare(string t)
+        {
+            bool asc = false, desc = false, cjk = false;
+            foreach (char ch in t)
+            {
+                if (IsCjk(ch)) cjk = true;
+                else if ("gjpqy()[]{}|;,".IndexOf(ch) >= 0) desc = true;
+                else if (char.IsUpper(ch) || char.IsDigit(ch) || "bdfhiklt'\"&/!?%$#@".IndexOf(ch) >= 0) asc = true;
+            }
+            if (cjk) return 0.95f;
+            if (asc && desc) return 1f;
+            if (asc || desc) return 0.78f;
+            return 0.55f;
+        }
+
+        // 把一行接到前一行后面：英文加空格、中文直接连、行尾连字符断开的单词接回去
+        static void Append(StringBuilder sb, string text)
+        {
+            if (sb.Length > 0 && text.Length > 0)
+            {
+                char last = sb[sb.Length - 1], first = text[0];
+                if (last == '-' && char.IsLower(first)) sb.Length--;
+                else if (!IsCjk(last) && !IsCjk(first)) sb.Append(' ');
+            }
+            sb.Append(text);
+        }
+
+        // 整理成段落文字（给翻译框用）：同一段的行接起来，行距明显变大处分段
+        public static string Layout(List<Line> lines)
+        {
+            StringBuilder sb = new StringBuilder();
+            float prevBottom = float.NaN, prevH = 0;
+            foreach (Line l in lines)
+            {
+                if (l.Text.Length == 0) continue;
+                if (sb.Length > 0 && !float.IsNaN(prevBottom) && Math.Abs(l.Top - prevBottom) > 0.8f * Math.Max(l.H, prevH)) sb.Append('\n');
+                Append(sb, l.Text);
+                prevBottom = l.Bottom; prevH = l.H;
+            }
+            return sb.ToString().Trim();
+        }
+
+        static float Center(Line l) { return (l.Top + l.Bottom) / 2f; }
+
+        // 把行分成块（一个表格单元格、一个标题、一段文字）：上下紧挨、左右对得上、字号相近的行归为一块
+        public static List<Block> Blocks(List<Line> lines)
+        {
+            List<Block> blocks = new List<Block>();
+            List<RectangleF> rects = new List<RectangleF>();
+            foreach (Line l in lines)
+            {
+                if (l.Text.Length == 0) continue;
+                int found = -1;
+                for (int i = blocks.Count - 1; i >= 0; i--)
+                {
+                    Line last = blocks[i].Lines[blocks[i].Lines.Count - 1];
+                    float h = l.H;
+                    foreach (Line bl in blocks[i].Lines) h = Math.Max(h, bl.H);
+                    float gap = l.Top - last.Bottom;
+                    if (gap < -0.3f * h || gap > 1.0f * h) continue;
+                    if (l.H > 2f * last.H || last.H > 2f * l.H) continue;   // 字号差很多：标题和正文分开（没有上下伸部的词看起来会矮一些，所以放宽到 2 倍）
+                    List<Line> bls = blocks[i].Lines;
+                    if (bls.Count >= 2)   // 行距突然变大（列表的下一项、下一段）：另起一块
+                    {
+                        float pitch = Center(last) - Center(bls[bls.Count - 2]);
+                        if (Center(l) - Center(last) > 1.2f * pitch + 1) continue;
+                    }
+                    RectangleF br = rects[i];
+                    float hov = Math.Min(l.Right, br.Right) - Math.Max(l.Left, br.Left);
+                    if (hov <= 0 && Math.Abs(l.Left - last.Left) > h) continue;
+                    found = i; break;
+                }
+                if (found < 0)
+                {
+                    blocks.Add(new Block());
+                    rects.Add(RectangleF.FromLTRB(l.Left, l.Top, l.Right, l.Bottom));
+                    found = blocks.Count - 1;
+                }
+                blocks[found].Lines.Add(l);
+                RectangleF r = rects[found];
+                rects[found] = RectangleF.FromLTRB(Math.Min(r.Left, l.Left), Math.Min(r.Top, l.Top), Math.Max(r.Right, l.Right), Math.Max(r.Bottom, l.Bottom));
+            }
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                StringBuilder sb = new StringBuilder();
+                foreach (Line l in blocks[i].Lines) Append(sb, l.Text);
+                blocks[i].Text = sb.ToString().Trim();
+                RectangleF r = rects[i];
+                blocks[i].Rect = Rectangle.FromLTRB((int)Math.Floor(r.Left), (int)Math.Floor(r.Top), (int)Math.Ceiling(r.Right), (int)Math.Ceiling(r.Bottom));
+            }
+            return blocks;
+        }
+
+        // 这块要不要翻：译成中文时，只翻含英文字母、且不是以中文为主的块；译成英文时，只翻含中文的块
+        public static bool NeedsTranslate(string t, bool toEnglish)
+        {
+            int cjk = 0, latin = 0;
+            foreach (char ch in t)
+            {
+                if (ch >= '一' && ch <= '鿿') cjk++;
+                else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) latin++;
+            }
+            if (toEnglish) return cjk > 0;
+            return latin >= 2 && !Translator.ToEnglish(t);
+        }
+    }
+
+    // ---------------------------------------------------------------- 框选翻译：把译文画回截图上
+    static class RegionRender
+    {
+        static int Lum(int c) { return (((c >> 16) & 255) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114) / 1000; }
+        static int Diff(int c, Color bg) { return Math.Abs(((c >> 16) & 255) - bg.R) + Math.Abs(((c >> 8) & 255) - bg.G) + Math.Abs((c & 255) - bg.B); }
+
+        class Info
+        {
+            public Color Bg, Fg;
+            public float Size;
+            public bool Bold;
+            public List<float> WordW = new List<float>(), Stroke = new List<float>();
+        }
+
+        // 一块译文怎么画：字体、拆好的行、每行中线的位置
+        class Plan
+        {
+            public ScreenOcr.Block B;
+            public Info I;
+            public Font F;
+            public List<string> Lines;
+            public float[] Centers;
+            public float Left, LineH;
+        }
+
+        // 用截图的副本作画（不要和界面线程同时用同一张图）
+        public static Bitmap Render(Bitmap src, List<ScreenOcr.Block> blocks, bool toEnglish)
+        {
+            Bitmap bmp = new Bitmap(src.Width, src.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g0 = Graphics.FromImage(bmp)) g0.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height));
+            int W = bmp.Width, H = bmp.Height;
+            int[] px = new int[W * H];
+            System.Drawing.Imaging.BitmapData bd = bmp.LockBits(new Rectangle(0, 0, W, H), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            for (int y = 0; y < H; y++) Marshal.Copy(new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride), px, y * W, W);
+            bmp.UnlockBits(bd);
+
+            List<ScreenOcr.Block> todo = new List<ScreenOcr.Block>();
+            foreach (ScreenOcr.Block b in blocks)
+                if (b.Translate && !string.IsNullOrEmpty(b.Trans) && !Same(b.Text, b.Trans)) todo.Add(b);   // 译文和原文一样（缩写、代号）：保留原图
+            Rectangle all = new Rectangle(0, 0, W, H);
+            Info[] info = new Info[todo.Count];
+            List<float> vals = new List<float>(), wts = new List<float>();
+            for (int i = 0; i < todo.Count; i++)
+            {
+                Info inf = new Info();
+                Rectangle r = Rectangle.Intersect(Rectangle.Inflate(todo[i].Rect, 2, 2), all);
+                inf.Bg = Background(px, W, H, r);
+                inf.Fg = Ink(px, W, r, inf.Bg, todo[i], all, inf);
+                List<float> ls = new List<float>();
+                foreach (ScreenOcr.Line l in todo[i].Lines) ls.Add(l.Size);
+                ls.Sort();
+                inf.Size = ls[ls.Count / 2];
+                vals.AddRange(inf.Stroke); wts.AddRange(inf.WordW);
+                info[i] = inf;
+            }
+            // 粗体：按笔画粗细把所有词分成两档，一块里大部分是粗的就用粗体
+            float cut = BoldCut(vals, wts);
+            foreach (Info inf in info)
+            {
+                float bw = 0, tw = 0;
+                for (int q = 0; q < inf.Stroke.Count; q++) { tw += inf.WordW[q]; if (inf.Stroke[q] > cut) bw += inf.WordW[q]; }
+                inf.Bold = tw > 0 && bw >= 0.6f * tw;
+            }
+            // 字号相近（相差 15% 以内）的块用同一个字号，表格里各格的字才一样大
+            int[] order = new int[todo.Count];
+            for (int i = 0; i < order.Length; i++) order[i] = i;
+            Array.Sort(order, delegate(int a, int b) { return info[a].Size.CompareTo(info[b].Size); });
+            for (int st = 0; st < order.Length; )
+            {
+                int en = st + 1;
+                while (en < order.Length && info[order[en]].Size <= info[order[st]].Size * 1.15f) en++;
+                float med = info[order[(st + en - 1) / 2]].Size;
+                for (int q = st; q < en; q++) info[order[q]].Size = med;
+                st = en;
+            }
+
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (StringFormat sf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PageUnit = GraphicsUnit.Pixel;
+                // 原文的行距（以字高为单位），给只有一行、译文却要排两行的块用
+                List<float> ratios = new List<float>();
+                foreach (ScreenOcr.Block b in blocks)
+                    for (int q = 1; q < b.Lines.Count; q++)
+                    {
+                        ScreenOcr.Line a = b.Lines[q - 1], c = b.Lines[q];
+                        float hh = Math.Max(a.H, c.H);
+                        if (hh > 0) ratios.Add(((c.Top + c.Bottom) - (a.Top + a.Bottom)) / 2f / hh);
+                    }
+                ratios.Sort();
+                float ratio = ratios.Count > 0 ? Math.Max(1.1f, Math.Min(2.5f, ratios[ratios.Count / 2])) : 1.5f;
+                List<Plan> plans = new List<Plan>();
+                for (int i = 0; i < todo.Count; i++) plans.Add(MakePlan(g, sf, px, W, H, todo[i], info[i], toEnglish, ratio));
+                // 先把所有原文和译文要占的地方都擦成底色，再统一写字（免得后擦的把先写的字擦掉一截）
+                foreach (Plan pl in plans)
+                    using (SolidBrush bg = new SolidBrush(pl.I.Bg))
+                    {
+                        foreach (ScreenOcr.Line l in pl.B.Lines)
+                            g.FillRectangle(bg, Grow(px, W, H, l, pl.I.Bg));
+                        for (int k = 0; k < pl.Lines.Count; k++)
+                        {
+                            float w = g.MeasureString(pl.Lines[k], pl.F, PointF.Empty, sf).Width;
+                            g.FillRectangle(bg, RectangleF.Intersect(new RectangleF(pl.Left - 2, pl.Centers[k] - pl.LineH / 2f, w + 4, pl.LineH), all));
+                        }
+                    }
+                foreach (Plan pl in plans)
+                {
+                    FontFamily ff = pl.F.FontFamily;
+                    float asc = pl.F.Size * ff.GetCellAscent(pl.F.Style) / ff.GetEmHeight(pl.F.Style);
+                    using (SolidBrush fg = new SolidBrush(pl.I.Fg))
+                        for (int k = 0; k < pl.Lines.Count; k++)
+                        {
+                            // 让译文的字和原文那一行的字在同一高度：中线对齐
+                            float baseline = pl.Centers[k] + (toEnglish ? 0.3f : 0.38f) * pl.F.Size;
+                            g.DrawString(pl.Lines[k], pl.F, fg, pl.Left, baseline - asc, sf);
+                        }
+                    pl.F.Dispose();
+                }
+            }
+            return bmp;
+        }
+
+        // 排一块译文。尽量保持原文的字号：先按原文的宽度排；行数多了就往右边的空白处加宽；还不够就往下面的空白处多排几行；都不行才缩小字号
+        static Plan MakePlan(Graphics g, StringFormat sf, int[] px, int W, int H, ScreenOcr.Block b, Info inf, bool toEnglish, float ratio)
+        {
+            string family = toEnglish ? "Segoe UI" : "Microsoft YaHei UI";
+            FontStyle style = inf.Bold ? FontStyle.Bold : FontStyle.Regular;
+            float em0 = Math.Max(9f, inf.Size * (toEnglish ? 1.0f : 0.85f));
+            List<ScreenOcr.Line> ls = new List<ScreenOcr.Line>(b.Lines);
+            ls.Sort(delegate(ScreenOcr.Line x, ScreenOcr.Line y) { return x.Top.CompareTo(y.Top); });
+            float[] c = new float[ls.Count];
+            float lineH = 0;
+            for (int i = 0; i < ls.Count; i++) { c[i] = (ls[i].Top + ls[i].Bottom) / 2f; lineH = Math.Max(lineH, ls[i].H); }
+            float pitch = 0;
+            if (c.Length >= 2)
+            {
+                List<float> d = new List<float>();
+                for (int i = 1; i < c.Length; i++) d.Add(c[i] - c[i - 1]);
+                d.Sort();
+                pitch = d[d.Count / 2];
+            }
+            float left = b.Rect.Left;
+            int w0 = Math.Max(1, b.Rect.Width);
+            int rightFree = FreeRight(px, W, b.Rect, inf.Bg, (int)(0.3f * em0), (int)Math.Max(4, 0.5f * em0));
+            int wMax = Math.Max(w0, rightFree - (int)left);
+            string text = b.Trans.Replace("\r", "").Replace('\n', ' ').Trim();
+            float lastBottom = ls[ls.Count - 1].Bottom;
+
+            Plan p = new Plan();
+            p.B = b; p.I = inf; p.Left = left;
+            float minEm = Math.Max(9f, em0 * 0.6f);
+            for (float em = em0; em >= minEm - 0.01f; em *= 0.93f)
+            {
+                Font f = new Font(family, em, style, GraphicsUnit.Pixel);
+                float lh = f.GetHeight(g);
+                float extra = Math.Max(lh, pitch > 0 ? pitch : ratio * lineH);
+                List<string> lines = Wrap(g, sf, text, f, w0, toEnglish);
+                if (lines.Count > c.Length && wMax > w0) lines = Wrap(g, sf, text, f, wMax, toEnglish);
+                float[] centers = Centers(c, lines.Count, extra);
+                bool ok = lines.Count <= c.Length;
+                if (!ok)
+                {
+                    float used = 0;
+                    foreach (string s in lines) used = Math.Max(used, g.MeasureString(s, f, PointF.Empty, sf).Width);
+                    float bottomFree = FreeBottom(px, W, H, (int)left, (int)(left + used), (int)(lastBottom + 0.35f * lineH) + 1, inf.Bg);
+                    ok = centers[centers.Length - 1] + lh / 2f <= bottomFree;
+                }
+                if (ok)
+                {
+                    p.F = f; p.Lines = lines; p.Centers = centers; p.LineH = lh;
+                    return p;
+                }
+                f.Dispose();
+            }
+            // 实在放不下：最小字号、行距收紧，照样画出来
+            {
+                Font f = new Font(family, minEm, style, GraphicsUnit.Pixel);
+                List<string> lines = Wrap(g, sf, text, f, wMax, toEnglish);
+                float lh = f.GetHeight(g);
+                float[] centers = new float[lines.Count];
+                for (int k = 0; k < lines.Count; k++) centers[k] = c[0] + k * lh * 1.05f;
+                p.F = f; p.Lines = lines; p.Centers = centers; p.LineH = lh;
+                return p;
+            }
+        }
+
+        // 原文一行要擦掉的范围：字框四周各往外扩一点（行内代码块的底色、下划线比字大一圈），碰到表格线就停
+        static Rectangle Grow(int[] px, int W, int H, ScreenOcr.Line l, Color bg)
+        {
+            float c = (l.Top + l.Bottom) / 2f, half = l.H / 2f + 3;
+            int x0 = Math.Max(0, (int)Math.Floor(l.Left) - 2), x1 = Math.Min(W - 1, (int)Math.Ceiling(l.Right) + 2);
+            int y0 = Math.Max(0, (int)Math.Floor(c - half)), y1 = Math.Min(H - 1, (int)Math.Ceiling(c + half));
+            int ext = Math.Max(3, (int)(0.35f * l.H));
+            for (int k = 0; k < ext && y0 > 0 && !RowIsRule(px, W, x0, x1, y0 - 1, bg); k++) y0--;
+            for (int k = 0; k < ext && y1 < H - 1 && !RowIsRule(px, W, x0, x1, y1 + 1, bg); k++) y1++;
+            for (int k = 0; k < ext && x0 > 0 && !ColIsRule(px, W, y0, y1, x0 - 1, bg); k++) x0--;
+            for (int k = 0; k < ext && x1 < W - 1 && !ColIsRule(px, W, y0, y1, x1 + 1, bg); k++) x1++;
+            return Rectangle.FromLTRB(x0, y0, x1 + 1, y1 + 1);
+        }
+
+        // 这一行（一列）像素是不是一条线：一大半都和底色不一样
+        static bool RowIsRule(int[] px, int W, int x0, int x1, int y, Color bg)
+        {
+            int on = 0;
+            for (int x = x0; x <= x1; x++) if (Diff(px[y * W + x], bg) > 36) on++;
+            return on * 2 > x1 - x0 + 1;
+        }
+
+        static bool ColIsRule(int[] px, int W, int y0, int y1, int x, Color bg)
+        {
+            int on = 0;
+            for (int y = y0; y <= y1; y++) if (Diff(px[y * W + x], bg) > 36) on++;
+            return on * 2 > y1 - y0 + 1;
+        }
+
+        // 每行译文的中线：前几行对齐原文各行，多出来的行按原文行距往下排
+        static float[] Centers(float[] c, int n, float extra)
+        {
+            float[] r = new float[Math.Max(1, n)];
+            for (int k = 0; k < r.Length; k++) r[k] = k < c.Length ? c[k] : c[c.Length - 1] + (k - c.Length + 1) * extra;
+            return r;
+        }
+
+        // 块的右边，一直到碰上别的东西（字、表格线）之前，都是空白
+        static int FreeRight(int[] px, int W, Rectangle r, Color bg, int skip, int pad)
+        {
+            for (int x = Math.Min(W - 1, r.Right + skip); x < W; x++)
+                for (int y = Math.Max(0, r.Top); y < r.Bottom && y < px.Length / W; y++)
+                    if (Diff(px[y * W + x], bg) > 36) return Math.Max(r.Right, x - pad);
+            return W - 2;
+        }
+
+        // 块的下面，一直到碰上别的东西之前的最后一行
+        static float FreeBottom(int[] px, int W, int H, int x0, int x1, int y0, Color bg)
+        {
+            x0 = Math.Max(0, x0); x1 = Math.Min(W - 1, x1);
+            for (int y = Math.Max(0, y0); y < H; y++)
+                for (int x = x0; x <= x1; x++)
+                    if (Diff(px[y * W + x], bg) > 36) return y - 2;
+            return H - 1;
+        }
+
+        // 折行：英文按词，中文按字（英文单词、数字不拆开）；逗号句号这类标点不放在行首
+        static List<string> Wrap(Graphics g, StringFormat sf, string text, Font f, float width, bool toEnglish)
+        {
+            List<string> tokens = new List<string>();
+            StringBuilder tok = new StringBuilder();
+            foreach (char ch in text)
+            {
+                bool word = ch < 128 && !char.IsWhiteSpace(ch);
+                if (char.IsWhiteSpace(ch)) { tok.Append(' '); tokens.Add(tok.ToString()); tok.Length = 0; continue; }
+                if (word) { tok.Append(ch); continue; }
+                if (tok.Length > 0) { tokens.Add(tok.ToString()); tok.Length = 0; }
+                tokens.Add(ch.ToString());
+            }
+            if (tok.Length > 0) tokens.Add(tok.ToString());
+
+            List<string> lines = new List<string>();
+            string cur = "";
+            foreach (string t in tokens)
+            {
+                string cand = cur + t;
+                if (cur.Length == 0 || g.MeasureString(cand.TrimEnd(), f, PointF.Empty, sf).Width <= width) { cur = cand; continue; }
+                if ("，。、；：？！）》」』”’…,.;:?!)%".IndexOf(t[0]) >= 0) { cur = cand; continue; }   // 行首禁则
+                lines.Add(cur.TrimEnd());
+                cur = t.TrimStart();
+                // 一个词比整行还宽：按字拆开
+                while (cur.Length > 1 && g.MeasureString(cur.TrimEnd(), f, PointF.Empty, sf).Width > width)
+                {
+                    int n = cur.Length - 1;
+                    while (n > 1 && g.MeasureString(cur.Substring(0, n), f, PointF.Empty, sf).Width > width) n--;
+                    lines.Add(cur.Substring(0, n));
+                    cur = cur.Substring(n);
+                }
+            }
+            if (cur.Trim().Length > 0 || lines.Count == 0) lines.Add(cur.TrimEnd());
+            return lines;
+        }
+
+        static bool Same(string a, string b)
+        {
+            StringBuilder x = new StringBuilder(), y = new StringBuilder();
+            foreach (char ch in a) if (char.IsLetterOrDigit(ch)) x.Append(char.ToLowerInvariant(ch));
+            foreach (char ch in b) if (char.IsLetterOrDigit(ch)) y.Append(char.ToLowerInvariant(ch));
+            return x.ToString() == y.ToString();
+        }
+
+        // 块周围一圈像素的中位色 = 底色
+        static Color Background(int[] px, int W, int H, Rectangle r)
+        {
+            Rectangle o = Rectangle.Intersect(Rectangle.Inflate(r, 2, 2), new Rectangle(0, 0, W, H));
+            List<int> ring = new List<int>();
+            for (int x = o.Left; x < o.Right; x++) { ring.Add(px[o.Top * W + x]); ring.Add(px[(o.Bottom - 1) * W + x]); }
+            for (int y = o.Top; y < o.Bottom; y++) { ring.Add(px[y * W + o.Left]); ring.Add(px[y * W + o.Right - 1]); }
+            if (ring.Count == 0) return Color.White;
+            ring.Sort(delegate(int a, int b) { return Lum(a).CompareTo(Lum(b)); });
+            int cc = ring[ring.Count / 2];
+            return Color.FromArgb(255, (cc >> 16) & 255, (cc >> 8) & 255, cc & 255);
+        }
+
+        // 和底色反差最大的那些像素的平均色 = 文字颜色；顺便量出每个词的笔画粗细（和字高之比），用来判断粗体
+        static Color Ink(int[] px, int W, Rectangle r, Color bg, ScreenOcr.Block b, Rectangle all, Info inf)
+        {
+            int bl = (bg.R * 299 + bg.G * 587 + bg.B * 114) / 1000;
+            int maxD = 0;
+            for (int y = r.Top; y < r.Bottom; y++)
+                for (int x = r.Left; x < r.Right; x++) maxD = Math.Max(maxD, Math.Abs(Lum(px[y * W + x]) - bl));
+            if (maxD < 40) return bl > 128 ? Color.FromArgb(31, 35, 40) : Color.White;
+            long sr = 0, sg = 0, sb = 0; int n = 0;
+            for (int y = r.Top; y < r.Bottom; y++)
+                for (int x = r.Left; x < r.Right; x++)
+                {
+                    int c = px[y * W + x];
+                    if (Math.Abs(Lum(c) - bl) >= maxD * 0.75) { sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255; n++; }
+                }
+            foreach (ScreenOcr.Line l in b.Lines)
+                foreach (ScreenOcr.OWord w in l.Words)
+                {
+                    Rectangle wr = Rectangle.Intersect(Rectangle.Round(w.R), all);
+                    List<int> runs = new List<int>();
+                    for (int y = wr.Top; y < wr.Bottom; y++)
+                    {
+                        int run = 0;
+                        for (int x = wr.Left; x <= wr.Right; x++)
+                        {
+                            bool on = x < wr.Right && Math.Abs(Lum(px[y * W + x]) - bl) > maxD * 0.5;
+                            if (on) run++;
+                            else if (run > 0) { runs.Add(run); run = 0; }
+                        }
+                    }
+                    if (runs.Count == 0 || l.Size <= 0) continue;
+                    runs.Sort();
+                    // 汉字的笔画本来就比英文字母细（常规体约 0.067 比 0.11），换算到同一把尺子上再比
+                    int cjk = 0;
+                    foreach (char ch in w.Text) if (ScreenOcr.IsCjk(ch)) cjk++;
+                    float st = runs[runs.Count / 2] / l.Size * (cjk * 2 > w.Text.Length ? 1.65f : 1f);
+                    if (st > 0.45f) continue;   // 不是正常的字（代码块底色、图标）：不算
+                    inf.Stroke.Add(st);
+                    inf.WordW.Add(wr.Width);
+                }
+            return Color.FromArgb((int)(sr / n), (int)(sg / n), (int)(sb / n));
+        }
+
+        // 粗体分界：所有词的笔画粗细明显分成两档时取两档中间，否则用经验值（常规体约 0.10~0.12，粗体 0.15 以上）
+        static float BoldCut(List<float> v, List<float> w)
+        {
+            int n = v.Count;
+            if (n < 2) return 0.14f;
+            int[] idx = new int[n];
+            for (int i = 0; i < n; i++) idx[i] = i;
+            Array.Sort(idx, delegate(int a, int b) { return v[a].CompareTo(v[b]); });
+            double total = 0, totalSum = 0;
+            foreach (int i in idx) { total += w[i]; totalSum += w[i] * v[i]; }
+            double w0 = 0, s0 = 0, best = -1; int at = -1;
+            for (int q = 0; q < n - 1; q++)
+            {
+                w0 += w[idx[q]]; s0 += w[idx[q]] * v[idx[q]];
+                double w1 = total - w0;
+                if (w0 <= 0 || w1 <= 0) continue;
+                double m0 = s0 / w0, m1 = (totalSum - s0) / w1;
+                double between = w0 * w1 * (m1 - m0) * (m1 - m0);
+                if (between > best) { best = between; at = q; }
+            }
+            if (at < 0) return 0.14f;
+            double lw = 0, ls = 0;
+            for (int q = 0; q <= at; q++) { lw += w[idx[q]]; ls += w[idx[q]] * v[idx[q]]; }
+            double lo = ls / lw, hi = (totalSum - ls) / (total - lw);
+            if (hi / lo < 1.25) return 0.14f;
+            // 常规体约 0.10~0.12，粗体 0.15 以上：分界只在这中间取，免得全是常规体时被硬分成两档
+            return Math.Max(0.125f, Math.Min(0.16f, (v[idx[at]] + v[idx[at + 1]]) / 2f));
+        }
+    }
+
+    // ---------------------------------------------------------------- 框选翻译：原地显示译文
+    // 一个和选区一样大的窗口，盖在原来的位置上：先显示截图，翻译好后换成“译文版截图”
+    class RegionOverlay : Form
+    {
+        readonly Bitmap orig;
+        Bitmap trans;
+        bool showOrig;
+        readonly Rectangle at;
+        readonly RegionBar bar;
+        public event Action TextModeRequested;
+        public string CopyText;
+
+        public RegionOverlay(Bitmap crop, Rectangle where, Theme th)
+        {
+            orig = crop; at = where;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            Bounds = where;
+            Cursor = Cursors.SizeAll;
+            bar = new RegionBar(th, Win.ScaleAt(new Point(where.Left, where.Top)));
+            bar.OrigClicked += delegate { showOrig = !showOrig; bar.SetOrig(showOrig); Invalidate(); };
+            bar.CopyClicked += delegate
+            {
+                if (string.IsNullOrEmpty(CopyText)) return;
+                try { Clipboard.SetText(CopyText); bar.Flash("已复制"); } catch { }
+            };
+            bar.TextClicked += delegate { if (TextModeRequested != null) TextModeRequested(); };
+            bar.CloseClicked += delegate { Close(); };
+            bar.Clicked += delegate { if (!IsDisposed) { Win.SetForegroundWindow(Handle); Activate(); } };   // 点完工具条，键盘焦点还给译文窗口（Esc、空格才有效）
+            KeyDown += delegate(object o, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) Close();
+                else if (e.KeyCode == Keys.Space && !showOrig && trans != null) { showOrig = true; bar.SetOrig(true); Invalidate(); }
+            };
+            KeyUp += delegate(object o, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Space && showOrig) { showOrig = false; bar.SetOrig(false); Invalidate(); }
+            };
+            LocationChanged += delegate { PlaceBar(); };
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80; /*WS_EX_TOOLWINDOW*/ return cp; }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Win.SetWindowPos(Handle, new IntPtr(-1) /*TOPMOST*/, at.Left, at.Top, at.Width, at.Height, 0x0010 /*NOACTIVATE*/);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x02E0) { m.Result = IntPtr.Zero; return; }   // WM_DPICHANGED：保持截图 1:1 显示
+            base.WndProc(ref m);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            bar.Owner = this;
+            bar.Show();
+            PlaceBar();
+            Win.SetForegroundWindow(Handle);
+            Activate();
+        }
+
+        void PlaceBar()
+        {
+            if (!bar.Visible) return;
+            Rectangle me = new Rectangle(Location, Size);
+            Rectangle wa = Screen.FromRectangle(me).WorkingArea;
+            int x = Math.Max(wa.Left, Math.Min(me.Right - bar.Width, wa.Right - bar.Width));
+            int y = me.Bottom + 4;
+            if (y + bar.Height > wa.Bottom) y = me.Top - bar.Height - 4;
+            if (y < wa.Top) y = me.Bottom - bar.Height - 4;
+            bar.Location = new Point(x, y);
+        }
+
+        public void SetStatus(string text, bool error) { bar.SetStatus(text, error); PlaceBar(); }
+
+        public void SetTranslated(Bitmap rendered, string status)
+        {
+            if (trans != null) trans.Dispose();
+            trans = rendered;
+            showOrig = false;
+            bar.SetReady();
+            bar.SetStatus(status, false);
+            PlaceBar();
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right) { Close(); return; }
+            if (e.Button == MouseButtons.Left)   // 拖动挪开，免得挡住后面的内容
+            {
+                Win.ReleaseCapture();
+                Win.SendMessage(Handle, 0xA1 /*WM_NCLBUTTONDOWN*/, new IntPtr(2 /*HTCAPTION*/), IntPtr.Zero);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Bitmap img = showOrig || trans == null ? orig : trans;
+            g.DrawImage(img, new Rectangle(0, 0, img.Width, img.Height));
+            using (Pen pen = new Pen(Color.FromArgb(37, 99, 235), 2f))
+                g.DrawRectangle(pen, 1, 1, Width - 2, Height - 2);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            bar.Close();
+            orig.Dispose();
+            if (trans != null) trans.Dispose();
+            base.OnFormClosed(e);
+        }
+    }
+
+    // 框选翻译结果下面的小工具条：状态、原文、复制译文、文字版、关闭
+    class RegionBar : Form
+    {
+        readonly Theme th;
+        readonly float sc;
+        readonly Font font;
+        readonly Label status;
+        readonly Pill origBtn, copyBtn, textBtn, closeBtn;
+        public event Action OrigClicked, CopyClicked, TextClicked, CloseClicked, Clicked;
+        readonly System.Windows.Forms.Timer flashTimer = new System.Windows.Forms.Timer();
+        string lastStatus = "";
+
+        public RegionBar(Theme theme, float scale)
+        {
+            th = theme; sc = scale;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            BackColor = th.Bg;
+            font = Win.UiFont(9f, sc, FontStyle.Regular);
+            status = new Label();
+            status.AutoSize = true;
+            status.Font = font;
+            status.ForeColor = th.Sub;
+            status.BackColor = th.Bg;
+            status.Text = "正在识别和翻译…";
+            Controls.Add(status);
+            origBtn = new Pill("看原文", th, font); origBtn.Click += delegate { if (OrigClicked != null) OrigClicked(); };
+            copyBtn = new Pill("复制译文", th, font); copyBtn.Click += delegate { if (CopyClicked != null) CopyClicked(); };
+            textBtn = new Pill("文字版", th, font); textBtn.Click += delegate { if (TextClicked != null) TextClicked(); };
+            closeBtn = new Pill("×", th, font); closeBtn.Click += delegate { if (CloseClicked != null) CloseClicked(); };
+            origBtn.Visible = copyBtn.Visible = false;
+            foreach (Pill p in new Pill[] { origBtn, copyBtn, textBtn, closeBtn })
+            {
+                p.FitWidth(sc);
+                p.Click += delegate { if (Clicked != null && !IsDisposed) Clicked(); };
+                Controls.Add(p);
+            }
+            KeyPreview = true;
+            KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Escape && CloseClicked != null) CloseClicked(); };
+            flashTimer.Interval = 1200;
+            flashTimer.Tick += delegate { flashTimer.Stop(); status.Text = lastStatus; Relayout(); };
+            Relayout();
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x08000000; /*TOOLWINDOW | NOACTIVATE*/ return cp; }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x02E0) { m.Result = IntPtr.Zero; return; }
+            base.WndProc(ref m);
+        }
+
+        void Relayout()
+        {
+            int pad = (int)(6 * sc), gap = (int)(2 * sc);
+            int h = (int)(32 * sc);
+            int x = pad + (int)(4 * sc);
+            Size ts = TextRenderer.MeasureText(status.Text, font);
+            status.Location = new Point(x, (h - ts.Height) / 2);
+            x += ts.Width + (int)(10 * sc);
+            foreach (Pill p in new Pill[] { origBtn, copyBtn, textBtn, closeBtn })
+            {
+                if (!p.Visible) continue;
+                p.Location = new Point(x, (h - p.Height) / 2);
+                x += p.Width + gap;
+            }
+            Size = new Size(x + pad, h);
+            Invalidate();
+        }
+
+        public void SetStatus(string text, bool error)
+        {
+            lastStatus = text;
+            status.Text = text;
+            status.ForeColor = error ? th.Error : th.Sub;
+            Relayout();
+        }
+
+        public void SetReady() { origBtn.Visible = copyBtn.Visible = true; Relayout(); }
+
+        public void SetOrig(bool on) { origBtn.Active = on; origBtn.Text = on ? "看译文" : "看原文"; origBtn.FitWidth(sc); Relayout(); }
+
+        public void Flash(string text) { status.Text = text; Relayout(); flashTimer.Stop(); flashTimer.Start(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (Pen p = new Pen(th.Border)) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            flashTimer.Dispose();
+            base.OnFormClosed(e);
+        }
+    }
+
     // ---------------------------------------------------------------- 托盘主程序
     class TrayApp : ApplicationContext
     {
         readonly NotifyIcon tray;
-        readonly HotkeyWindow hotkey, speakKey;
-        readonly ToolStripMenuItem autoStartItem, engGoogle, engAi, prioDeep, prioQwen, selBtnItem, lockItem, silentItem;
+        readonly HotkeyWindow hotkey, speakKey, regionKey;
+        readonly ToolStripMenuItem regionItem, autoStartItem, engGoogle, engAi, prioDeep, prioQwen, selBtnItem, lockItem, silentItem;
         static readonly Icon IconOn = MakeIcon(Color.FromArgb(22, 163, 74));      // 绿色：正常工作
         static readonly Icon IconSilent = MakeIcon(Color.FromArgb(234, 88, 12));  // 橙色：静默中
         readonly FloatButton floatBtn;
@@ -2019,6 +3253,9 @@ namespace HuaciTranslator
                 }
             };
             menu.Items.Add(lockItem);
+            regionItem = new ToolStripMenuItem("框选翻译（截图识字）");
+            regionItem.Click += delegate { StartRegion(true); };
+            menu.Items.Add(regionItem);
             menu.Items.Add("翻译剪贴板里的文字", null, delegate { TranslateClipboard(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("编辑配置（API Key、热键）", null, delegate { OpenConfig(); });
@@ -2039,6 +3276,8 @@ namespace HuaciTranslator
             hotkey.Pressed += OnHotkey;
             speakKey = new HotkeyWindow();
             speakKey.Pressed += OnSpeakHotkey;
+            regionKey = new HotkeyWindow();
+            regionKey.Pressed += delegate { SelectionGrabber.MaskAltRelease(); StartRegion(false); };
 
             floatBtn = new FloatButton();
             floatBtn.Pressed += OnFloatPressed;
@@ -2078,6 +3317,7 @@ namespace HuaciTranslator
             selBtnItem.Checked = cfg.SelectionButton;
             lockItem.Checked = cfg.LockPosition;
             silentItem.Checked = cfg.Silent;
+            regionItem.ShortcutKeyDisplayString = cfg.RegionHotkey;
             autoStartItem.Checked = IsAutoStart();
             tray.Icon = cfg.Silent ? IconSilent : IconOn;
             string t = "划词翻译 · " + (cfg.Silent ? "静默中（双击图标恢复）" : Config.AiName(cfg.EffectiveEngine));
@@ -2104,6 +3344,9 @@ namespace HuaciTranslator
         {
             string err = null;
             if (cfg.Silent || cfg.Hotkey.Length == 0) hotkey.Unregister(); else err = hotkey.Register(cfg.Hotkey);
+            string err3 = null;
+            if (cfg.Silent || cfg.RegionHotkey.Length == 0) regionKey.Unregister(); else err3 = regionKey.Register(cfg.RegionHotkey);
+            if (err3 != null) { err3 = err3.Replace("热键", "框选翻译快捷键"); err = err == null ? err3 : err + "\n" + err3; }
             speakKeyOn = false;
             speakKeySpec = null;
             UpdateSpeakKey();
@@ -2249,6 +3492,102 @@ namespace HuaciTranslator
             }
             catch (Exception ex) { Log.Error("翻译", ex); }
             finally { busy = false; }
+        }
+
+        // 框选翻译：拖框 → Windows OCR 识别 → 照常翻译（锁定时显示在锁定位置，否则显示在选区左下角）
+        async void StartRegion(bool fromMenu)
+        {
+            if (busy || RegionPicker.Active) return;
+            if (!fromMenu && cfg.Silent) return;
+            floatBtn.HideNow();
+            if (fromMenu) await Task.Delay(250);   // 等托盘菜单消失，别把菜单截进去
+            try { RegionPicker.Pick(OnRegionPicked); }
+            catch (Exception ex) { Log.Error("框选截图", ex); }
+        }
+
+        RegionOverlay regionOverlay;
+
+        async void OnRegionPicked(Bitmap crop, Rectangle where)
+        {
+            if (crop == null) return;   // 取消了
+            if (busy) { crop.Dispose(); return; }
+            busy = true;
+            List<ScreenOcr.Line> lines = null;
+            string err = null;
+            try { lines = await Task.Run(delegate { return ScreenOcr.Analyze(crop); }); }
+            catch (Exception ex) { err = ex.Message; Log.Error("文字识别", ex); }
+            finally { busy = false; }
+            if (err != null) { crop.Dispose(); tray.ShowBalloonTip(5000, "划词翻译", "文字识别失败：" + err, ToolTipIcon.Warning); return; }
+            string text = ScreenOcr.Layout(lines);
+            if (text.Length == 0)
+            {
+                crop.Dispose();
+                tray.ShowBalloonTip(3000, "划词翻译", "框选的区域里没有识别到文字。", ToolTipIcon.Info);
+                return;
+            }
+            cfg = Config.Load();
+            List<ScreenOcr.Block> blocks = ScreenOcr.Blocks(lines);
+            // 只框了一个词或一小段：用翻译框（有音标、词典释义）
+            if (!cfg.RegionOverlay || (blocks.Count == 1 && text.Length <= 40))
+            {
+                crop.Dispose();
+                Start(text, new Point(where.Left, where.Bottom));
+                return;
+            }
+            ShowRegionOverlay(crop, where, text, blocks);
+        }
+
+        async void ShowRegionOverlay(Bitmap crop, Rectangle where, string text, List<ScreenOcr.Block> blocks)
+        {
+            if (regionOverlay != null && !regionOverlay.IsDisposed) regionOverlay.Close();
+            if (current != null && !current.IsDisposed && !cfg.LockPosition) current.Close();
+            Bitmap work = new Bitmap(crop);   // 后台作画用副本，界面上显示的那张不动
+            RegionOverlay ov = new RegionOverlay(crop, where, Theme.Current());
+            regionOverlay = ov;
+            ov.TextModeRequested += delegate { ov.Close(); Start(text, new Point(where.Left, where.Bottom)); };
+            ov.FormClosed += delegate { if (regionOverlay == ov) regionOverlay = null; };
+            ov.Show();
+
+            bool toEn = Translator.ToEnglish(text);
+            bool malay = !toEn && Translator.IsMalay(text);
+            List<string> items = new List<string>();
+            foreach (ScreenOcr.Block b in blocks)
+            {
+                b.Translate = ScreenOcr.NeedsTranslate(b.Text, toEn);
+                if (b.Translate) items.Add(b.Text);
+            }
+            if (items.Count == 0) { work.Dispose(); ov.SetStatus(toEn ? "没有需要译成英文的中文" : "没有需要翻译的外文", false); return; }
+
+            Config c = cfg;
+            string engine = c.EffectiveEngine, used = engine, error = null, note = null;
+            Bitmap rendered = await Task.Run(delegate
+            {
+                string e1;
+                string[] res = Translator.TranslateList(c, engine, items, toEn, malay, out e1);
+                if (res == null && engine == "google" && c.ActiveAi != null)
+                {
+                    string e2;
+                    res = Translator.TranslateList(c, c.ActiveAi, items, toEn, malay, out e2);
+                    if (res != null) { used = c.ActiveAi; note = "谷歌用不了，已改用" + Config.AiName(used); }
+                    else e1 = e2;
+                }
+                if (res == null) { error = e1; return (Bitmap)null; }
+                int k = 0;
+                foreach (ScreenOcr.Block b in blocks) if (b.Translate) b.Trans = res[k++];
+                return RegionRender.Render(work, blocks, toEn);
+            });
+            work.Dispose();
+            if (ov.IsDisposed) { if (rendered != null) rendered.Dispose(); return; }
+            if (rendered == null) { ov.SetStatus(error ?? "翻译失败", true); return; }
+            StringBuilder copy = new StringBuilder();
+            foreach (ScreenOcr.Block b in blocks)
+            {
+                string t = b.Translate && !string.IsNullOrEmpty(b.Trans) ? b.Trans : b.Text;
+                if (copy.Length > 0) copy.Append("\r\n");
+                copy.Append(t);
+            }
+            ov.CopyText = copy.ToString();
+            ov.SetTranslated(rendered, note ?? (Config.AiName(used) + " · 按住空格看原文"));
         }
 
         void TranslateClipboard()
@@ -2420,6 +3759,7 @@ namespace HuaciTranslator
             watcher.Dispose();
             hotkey.Dispose();
             speakKey.Dispose();
+            regionKey.Dispose();
             floatBtn.Close();
             tray.Visible = false;
             tray.Dispose();
