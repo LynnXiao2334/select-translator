@@ -4,6 +4,8 @@
 
 在任何软件里选中一段文字，旁边会冒出一个蓝色的小 **“译”** 按钮，点一下就在鼠标旁弹出译文。也可以用热键 **Ctrl+Alt+T**。中文自动译成英文，英文自动译成中文；选中单个英文单词时显示词典式释义；选中英文单词或短语时还会显示英/美音标，点一下就能听发音。
 
+图片、扫描版 PDF、视频字幕这类**选不中的文字**，按 **Alt+Q** 框选一块屏幕区域，程序用 Windows 自带的文字识别（OCR）认出文字并翻译，**译文直接盖在原文位置上**，表格、PPT 的排版保持不变。详见下文[框选翻译（截图识字）](#框选翻译截图识字)。
+
 ## 安装与启动
 
 1. 把整个文件夹放到你想放的位置，例如 `C:\Tools\HuaciTranslator`。
@@ -108,6 +110,9 @@
 - **401 / 402 错误**：AI 的 Key 不对 / 余额不足。千问报 401 时，还要检查 Key 和 `qwen_base_url` 是不是同一个站（中国站 / 国际站）。
 - **杀毒软件报警**：程序会监听鼠标、模拟按键来取词，且没有数字签名，个别杀软可能误报，添加信任即可。源码全部在 `HuaciTranslator.cs` 里。
 - **程序意外退出**：v0.3 起程序会自动重新启动并弹出提示，原因记在程序目录的 `error.log` 里。如果反复出现，把 `error.log` 发给 Claude 即可。
+- **框选后提示“没有识别到文字”**：框里的字太小、太模糊或是艺术字。把框画得紧一点，或先把页面放大再框。
+- **框选后提示“没有安装可用的 Windows 文字识别语言包”**：打开 设置 → 时间和语言 → 语言和区域，添加“English”或“中文（简体）”语言（勾选“光学字符识别”），装完后重试。
+- **Alt+Q 在 Office 里不好用了**：Alt+Q 是 Office 的“搜索”快捷键，被本程序占用了。在 `config.ini` 里把 `region_hotkey` 改成 `Alt+W` 等其他键，再「重新加载配置」。
 - **找不到编译器**：`build.bat` 使用系统自带的 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`，Win10 / 11 默认都有。
 
 ## 文件清单
@@ -125,6 +130,8 @@
 # English
 
 Select text in any app and a small blue **"译"** button appears next to it. Click it and the translation pops up next to your cursor. You can also press **Ctrl+Alt+T**. Chinese is translated to English and English to Chinese automatically. Selecting a single English word shows a dictionary-style entry. English words and short phrases also show UK/US phonetics; click one to hear it.
+
+For **text you can't select**, such as images, scanned PDFs or video subtitles, press **Alt+Q** and drag a box over part of the screen. The text is read with Windows' built-in OCR, translated, and **drawn back over the original in place**, so tables and slides keep their layout. See [Region translation (OCR)](#region-translation-ocr) below.
 
 ## Install and run
 
@@ -230,6 +237,9 @@ Created on first run, in the same folder as the exe.
 - **Error 401 / 402**: wrong AI key / not enough balance. For Qwen 401, also check that the key and `qwen_base_url` are from the same site (China or international).
 - **Antivirus warning**: the app watches mouse clicks and simulates key presses to read the selection, and it isn't code-signed, so some antivirus tools may flag it. All the code is in `HuaciTranslator.cs`.
 - **The app quits unexpectedly**: from v0.3 it restarts itself and shows a notice. The cause is written to `error.log` in the app folder. If it keeps happening, send that file to Claude.
+- **"没有识别到文字" (no text recognized) after boxing**: the text is too small, blurry or decorative. Draw a tighter box, or zoom the page in first.
+- **"没有安装可用的 Windows 文字识别语言包" (no OCR language pack)**: open Settings → Time & language → Language & region, add English or Chinese (Simplified) with "Optical character recognition" ticked, then try again.
+- **Alt+Q stopped working in Office**: Alt+Q is Office's Search shortcut and the app takes it over. Set `region_hotkey` in `config.ini` to another key such as `Alt+W`, then reload the settings.
 - **Compiler not found**: `build.bat` uses `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`, which ships with Windows 10 and 11.
 
 ## Files
