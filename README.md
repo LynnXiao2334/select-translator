@@ -122,6 +122,11 @@
 - `HuaciTranslator.exe`：编译后生成
 - `error.log`：出错时才会生成，记录出错原因
 - `config.ini`：首次运行时自动生成，**含有你的 Key，不要分享或上传**
+- `LICENSE`：MIT 许可证
+
+## 许可证
+
+本项目以 [MIT 许可证](LICENSE) 开源：可以免费使用、修改、分发和商用，只需保留版权声明。
 
 ---
 
@@ -249,3 +254,8 @@ Created on first run, in the same folder as the exe.
 - `HuaciTranslator.exe`: created by the build
 - `error.log`: created only when something goes wrong; records the cause
 - `config.ini`: created on first run. **It holds your key; never share or upload it**
+- `LICENSE`: the MIT License
+
+## License
+
+Released under the [MIT License](LICENSE): free to use, modify, distribute and use commercially, as long as the copyright notice is kept.
