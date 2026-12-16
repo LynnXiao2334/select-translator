@@ -15,3 +15,6 @@ desktop.ini
 
 # 运行时错误日志
 error.log
+
+# 发布用的压缩包和版本说明 / Release packages and notes
+release/
