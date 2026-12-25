@@ -1,0 +1,2 @@
+# cmd.exe misreads this UTF-8 batch file unless it has Windows line endings, also in GitHub ZIP downloads
+*.bat text eol=crlf

@@ -36,6 +36,8 @@ namespace HuaciTranslator
 
         static Mutex mutex;
         static int restarting;
+        static bool wasRestarted;
+        static readonly DateTime startedAt = DateTime.UtcNow;
 
         // 按“每个显示器各自的缩放”工作：多屏缩放比例不同时，鼠标坐标和窗口坐标才是同一套（物理像素）
         static void MakeDpiAware()
@@ -49,6 +51,7 @@ namespace HuaciTranslator
         static void Main(string[] args)
         {
             bool restarted = args.Length > 0 && args[0] == "--restarted";
+            wasRestarted = restarted;
             bool created = false;
             // 自动重启时旧进程可能还没完全退出，多等一会儿
             for (int i = 0; i < (restarted ? 50 : 1); i++)
@@ -83,9 +86,21 @@ namespace HuaciTranslator
 
             MakeDpiAware();
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            ServicePointManager.Expect100Continue = false;      // 发送正文前不多等一次来回
+            ServicePointManager.UseNagleAlgorithm = false;
+            ServicePointManager.DefaultConnectionLimit = 8;     // 默认同一网站只能同时开 2 个连接，连着查几个词，后面的就要排队
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new TrayApp(restarted));
+            TrayApp app;
+            try { app = new TrayApp(restarted); }
+            catch (Exception ex)
+            {
+                // 启动阶段就出错，重启多少次都一样：说明原因后退出
+                Log.Error("启动", ex);
+                MessageBox.Show("划词翻译启动失败：" + ex.Message, "划词翻译", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            Application.Run(app);
             try { mutex.ReleaseMutex(); } catch { }
         }
 
@@ -93,6 +108,8 @@ namespace HuaciTranslator
         {
             if (Interlocked.Exchange(ref restarting, 1) == 1) return;
             try { mutex.ReleaseMutex(); } catch { }
+            // 刚自动重启完又崩溃：再重启也一样，停下来，免得没完没了
+            if (wasRestarted && (DateTime.UtcNow - startedAt).TotalSeconds < 15) return;
             try { Process.Start(Application.ExecutablePath, "--restarted"); } catch { }
         }
     }
@@ -103,7 +120,12 @@ namespace HuaciTranslator
         static readonly object gate = new object();
         public static string FilePath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "error.log"); } }
 
-        public static void Error(string where, Exception ex)
+        public static void Error(string where, Exception ex) { Write(where, (ex == null ? "(未知错误)" : ex.ToString()) + "\r\n"); }
+
+        // 意料之中的小问题（比如有道没有这个词的录音）：只记一行
+        public static void Note(string where, string what) { Write(where, what); }
+
+        static void Write(string where, string what)
         {
             try
             {
@@ -112,8 +134,7 @@ namespace HuaciTranslator
                     FileInfo fi = new FileInfo(FilePath);
                     if (fi.Exists && fi.Length > 512 * 1024) fi.Delete();
                     File.AppendAllText(FilePath,
-                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + where + "] v1.0\r\n" +
-                        (ex == null ? "(未知错误)" : ex.ToString()) + "\r\n\r\n", new UTF8Encoding(false));
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + where + "] v1.0\r\n" + what + "\r\n", new UTF8Encoding(false));
                 }
             }
             catch { }
@@ -160,12 +181,26 @@ namespace HuaciTranslator
 
         public bool HasLockPoint { get { return LockX != int.MinValue && LockY != int.MinValue; } }
 
-        public bool HasKey { get { return ApiKey.Length > 0; } }
+        public static bool Writable = true;     // 程序所在的文件夹能不能写（放在 Program Files 里就不能）
+
+        // 所有设置拼成一串，用来判断配置文件的内容有没有变（只在内存里比较，不输出）
+        public string Signature
+        {
+            get
+            {
+                return string.Join("\n", new string[] {
+                    ApiKey, BaseUrl, Model, Hotkey, SpeakHotkey, RegionHotkey, RegionOverlay.ToString(), Engine, QwenKey, QwenBaseUrl, QwenModel,
+                    string.Join(",", AiPriority.ToArray()), SelectionButton.ToString(), Fallback.ToString(), MaxChars.ToString(), WordMode.ToString(),
+                    Phonetic.ToString(), FontSize.ToString(), LockPosition.ToString(), Silent.ToString(), LockX.ToString(), LockY.ToString() });
+            }
+        }
 
         public static string Dir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
         public static string FilePath { get { return Path.Combine(Dir, "config.ini"); } }
 
         static bool Bool(string v) { v = v.ToLowerInvariant(); return v == "1" || v == "true" || v == "yes" || v == "on"; }
+
+        public bool FromFile;        // 真的读到了配置文件（没有被占用、也不是正在保存的空文件）
 
         public static Config Load()
         {
@@ -174,7 +209,7 @@ namespace HuaciTranslator
             for (int i = 0; i < 5 && File.Exists(FilePath); i++)
             {
                 // 文件正被记事本保存或被杀毒软件扫描时会短暂打不开，稍等重试，不再因此闪退
-                try { all = File.ReadAllLines(FilePath, Encoding.UTF8); break; }
+                try { all = File.ReadAllLines(FilePath, Encoding.UTF8); c.FromFile = all.Length > 0; break; }
                 catch (IOException) { Thread.Sleep(50); }
                 catch (UnauthorizedAccessException) { break; }
             }
@@ -246,7 +281,7 @@ namespace HuaciTranslator
             {
                 try { SetOnce(key, value); return; }
                 catch (IOException) { Thread.Sleep(50); }
-                catch (Exception ex) { Log.Error("写配置", ex); return; }
+                catch (Exception ex) { Writable = false; Log.Error("写配置", ex); return; }
             }
         }
 
@@ -270,7 +305,7 @@ namespace HuaciTranslator
         {
             if (File.Exists(FilePath)) return;
             string tpl =
-                "# 划词翻译 配置文件（改完保存后，在托盘图标右键点「重新加载配置」）\r\n" +
+                "# 划词翻译 配置文件（改完保存就自动生效，不用重启程序）\r\n" +
                 "\r\n" +
                 "# 翻译引擎：google（免费，无需 Key）或 ai（用下面优先级最高、已填 Key 的 AI）\r\n" +
                 "engine = google\r\n" +
@@ -317,7 +352,9 @@ namespace HuaciTranslator
                 "\r\n" +
                 "# 静默模式（1 开，0 关）：暂停划词翻译和热键，托盘图标变橙色。一般在托盘图标右键菜单里切换\r\n" +
                 "silent = 0\r\n";
-            File.WriteAllText(FilePath, tpl + QwenBlock, new UTF8Encoding(true));
+            // 放在没有写入权限的文件夹里时，用默认设置照常运行，由界面提示用户换个位置
+            try { File.WriteAllText(FilePath, tpl + QwenBlock, new UTF8Encoding(true)); }
+            catch (Exception ex) { Writable = false; Log.Error("创建配置", ex); }
         }
 
         const string QwenBlock =
@@ -416,12 +453,27 @@ namespace HuaciTranslator
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
         [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
         [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
-        const uint KEYUP = 0x2;
+        [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        const uint KEYUP = 0x2, EXTENDED = 0x1;
 
         // 带上硬件扫描码：有些软件按扫描码认键，扫描码为 0 时会漏掉 Ctrl
         static void Key(byte vk, bool up)
         {
-            keybd_event(vk, (byte)MapVirtualKey(vk, 0 /*MAPVK_VK_TO_VSC*/), up ? KEYUP : 0, UIntPtr.Zero);
+            keybd_event(vk, (byte)MapVirtualKey(vk, 0 /*MAPVK_VK_TO_VSC*/), (up ? KEYUP : 0) | (vk == 0x2D ? EXTENDED : 0), UIntPtr.Zero);
+        }
+
+        // 这些窗口用 Ctrl+Insert 复制，不用 Ctrl+C：
+        // 命令行里没选中文字时，Ctrl+C 的意思是“中断正在运行的程序”；Word 忙的时候可能把 Ctrl+C 当成打了个字母 c，替换掉选中的单词
+        static readonly HashSet<string> Terminals = new HashSet<string>(new string[] {
+            "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "PuTTY", "VirtualConsoleClass"
+        });
+
+        static byte CopyKey(IntPtr window)
+        {
+            string cls = Win.ClassOf(window);
+            bool insert = Terminals.Contains(cls) || (cls == "OpusApp" && Win.ProcessOf(window) == "winword");   // WPS 的窗口类名也叫 OpusApp，它照旧用 Ctrl+C
+            return insert ? (byte)0x2D : (byte)0x43;
         }
 
         static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -443,7 +495,8 @@ namespace HuaciTranslator
         static readonly string[] SafeFormats =
         {
             DataFormats.UnicodeText, DataFormats.Text, DataFormats.Rtf, DataFormats.Html,
-            DataFormats.CommaSeparatedValue, DataFormats.FileDrop, DataFormats.Bitmap
+            DataFormats.CommaSeparatedValue, DataFormats.FileDrop, DataFormats.Bitmap,
+            "Preferred DropEffect"      // 区分“剪切”和“复制”文件，不带上的话剪切的文件会变成复制
         };
 
         [HandleProcessCorruptedStateExceptions, SecurityCritical]
@@ -467,7 +520,11 @@ namespace HuaciTranslator
                         }
                         catch (Exception ex) { Log.Error("备份剪贴板 " + f, ex); }
                     }
-                    return count > 0 ? copy : null;
+                    if (count == 0) return null;
+                    // 还原的内容不再进 Win+V 历史：它原来就在历史里；密码管理器特意标了“不要记录”的密码，更不能因为还原而被记下来
+                    foreach (string f in new string[] { "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard" })
+                        copy.SetData(f, false, new MemoryStream(new byte[4]));
+                    return copy;
                 }
                 catch (ExternalException) { Thread.Sleep(30); }
                 catch (Exception ex) { Log.Error("备份剪贴板", ex); return null; }
@@ -496,9 +553,12 @@ namespace HuaciTranslator
             catch (ExternalException) { return null; }
         }
 
+        static Task restoring;      // 上一次取词后，剪贴板还没还原完
+
         // 在 UI 线程调用
         public static async Task<string> GrabAsync()
         {
+            if (restoring != null) await restoring;
             // 等用户松开热键（否则 Ctrl+C 会变成 Ctrl+Alt+C）
             for (int i = 0; i < 75 && AnyModifierDown(); i++) await Task.Delay(20);
             if (AnyModifierDown())
@@ -508,8 +568,12 @@ namespace HuaciTranslator
                     if (Down(vk)) keybd_event(vk, 0, KEYUP, UIntPtr.Zero);
             }
 
+            DateTimeOffset began = DateTimeOffset.Now;
             IDataObject saved = Backup();
-            try { Clipboard.Clear(); } catch { }
+            // 用系统的“剪贴板改动次数”判断复制有没有成功，不用先把剪贴板清空：
+            // 什么都没选中时，用户剪贴板里的东西（包括 Excel 单元格这类没法完整备份的）原封不动
+            uint seq = GetClipboardSequenceNumber();
+            byte copyKey = CopyKey(GetForegroundWindow());
 
             // 模拟 Ctrl+C。以前四个按键一口气发出去，有些软件（实时查询按键状态的）处理到 C 时
             // Ctrl 已经抬起，收到的就是普通的 c，会把选中的单词替换成 c。
@@ -520,24 +584,74 @@ namespace HuaciTranslator
             try
             {
                 await Task.Delay(30);
-                Key(0x43, false);                           // C down
+                Key(copyKey, false);
                 await Task.Delay(30);
-                Key(0x43, true);                            // C up
-                for (int i = 0; i < 40; i++)                // 最多等约 800ms
+                Key(copyKey, true);
+                Stopwatch w = Stopwatch.StartNew();
+                while (w.ElapsedMilliseconds < 800)
                 {
-                    await Task.Delay(20);
-                    if (i == 4) { Key(0x11, true); ctrlHeld = false; }   // 约 100ms 后抬起 Ctrl，不影响用户后续打字
+                    await Task.Delay(10);
+                    if (ctrlHeld && w.ElapsedMilliseconds >= 100) { Key(0x11, true); ctrlHeld = false; }   // 约 100ms 后抬起 Ctrl，不影响用户后续打字
+                    // 剪贴板没变就不去打开它：免得挡住正在往里写的软件，也不会把原来的内容误当成选中的文字
+                    if (GetClipboardSequenceNumber() == seq) continue;
                     text = TryGetText();
                     if (!string.IsNullOrEmpty(text)) break;
                 }
             }
             finally { if (ctrlHeld) Key(0x11, true); }      // 无论如何都要抬起 Ctrl
-            await Task.Delay(30);
-            Restore(saved);
+            if (GetClipboardSequenceNumber() != seq) restoring = RestoreLater(saved, text, began);   // 先把文字交出去翻译，剪贴板随后还原
             return text;
+        }
+
+        static async Task RestoreLater(IDataObject saved, string text, DateTimeOffset began)
+        {
+            try
+            {
+                await Task.Delay(30);                       // 等对方软件把其余格式写完
+                Restore(saved);
+                if (!string.IsNullOrEmpty(text)) ClipHistory.Forget(text, began);
+            }
+            catch (Exception ex) { Log.Error("还原剪贴板", ex); }
         }
     }
 
+    // ---------------------------------------------------------------- Win+V 剪贴板历史
+    // 取词时模拟的复制会在历史里留一条，而历史最多只存 25 条：查 25 个词，用户自己复制过的东西就全被挤掉了。
+    // 所以取完词把这一条从历史里删掉。
+    static class ClipHistory
+    {
+        public static void Forget(string text, DateTimeOffset since)
+        {
+            try { Run(text, since); } catch { }             // Windows 10 1809 以前没有剪贴板历史
+        }
+
+        static string Norm(string s) { return s.Replace("\r", "").Trim(); }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static async void Run(string text, DateTimeOffset since)
+        {
+            try
+            {
+                if (!Windows.ApplicationModel.DataTransfer.Clipboard.IsHistoryEnabled()) return;
+                foreach (int wait in new int[] { 150, 400, 1000 })      // 系统记录历史会慢一点
+                {
+                    await Task.Delay(wait);
+                    Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult r =
+                        await ScreenOcr.Await(Windows.ApplicationModel.DataTransfer.Clipboard.GetHistoryItemsAsync());
+                    if (r.Status != Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResultStatus.Success) return;
+                    for (int i = 0; i < r.Items.Count && i < 3; i++)
+                    {
+                        Windows.ApplicationModel.DataTransfer.ClipboardHistoryItem it = r.Items[i];
+                        if (it.Timestamp < since.AddSeconds(-1) || !it.Content.Contains("Text")) continue;    // 只删这次取词留下的
+                        if (Norm(await ScreenOcr.Await(it.Content.GetTextAsync())) != Norm(text)) continue;
+                        Windows.ApplicationModel.DataTransfer.Clipboard.DeleteItemFromHistory(it);
+                        return;
+                    }
+                }
+            }
+            catch { }                                       // 清理不了不影响翻译
+        }
+    }
 
     // ---------------------------------------------------------------- 翻译引擎
     class Job
@@ -547,6 +661,25 @@ namespace HuaciTranslator
         public Action OnDone;
         public Action<string> OnSource;   // 谷歌识别出的原文语言（如 ms、id、en）
         public Func<bool> Cancelled;
+        public Action<int> OnLine;        // 框选翻译：AI 已经返回了几行（显示进度用）
+
+        readonly List<HttpWebRequest> requests = new List<HttpWebRequest>();
+        bool aborted;
+
+        public HttpWebRequest Track(HttpWebRequest r)
+        {
+            lock (requests) { if (!aborted) { requests.Add(r); return r; } }
+            r.Abort();
+            return r;
+        }
+
+        // 翻译框关了或换了引擎：马上断开，不让用不着的请求占着连接
+        public void Abort()
+        {
+            HttpWebRequest[] all;
+            lock (requests) { aborted = true; all = requests.ToArray(); requests.Clear(); }
+            foreach (HttpWebRequest r in all) try { r.Abort(); } catch { }
+        }
     }
 
     static class Translator
@@ -607,15 +740,83 @@ namespace HuaciTranslator
             return true;
         }
 
+        // 选单词时常会带上旁边的标点，如 “library,” 或 “(library)”：去掉后还是英文单词/短语，就按单词处理（才有词典释义和音标）
+        public static string CleanWord(string s)
+        {
+            string t = s.Trim().Replace('’', '\'').Replace('‘', '\'');
+            t = t.TrimStart(' ', '"', '“', '”', '\'', '(', '[', '{', '<', '（', '【', '《', '「').TrimEnd(' ', '"', '“', '”', '\'', ')', ']', '}', '>', '）', '】', '》', '」', ',', '.', ';', ':', '!', '?', '，', '。', '；', '：', '！', '？', '、', '…');
+            return Phonetics.Eligible(t) ? t : s;
+        }
+
+        // ---------- 提前建好到翻译服务器的加密连接。新建一次要 0.3~1 秒，等真正翻译时就不用再等
+        static readonly Dictionary<string, DateTime> lastUse = new Dictionary<string, DateTime>();
+
+        static bool RecentlyUsed(string engine, bool mark)
+        {
+            lock (lastUse)
+            {
+                DateTime t;
+                bool recent = lastUse.TryGetValue(engine, out t) && (DateTime.UtcNow - t).TotalSeconds < 40;   // 闲置太久服务器会断开
+                if (mark) lastUse[engine] = DateTime.UtcNow;
+                return recent;
+            }
+        }
+
+        // 只建立连接，不发送任何选中的文字
+        public static void Warm(Config cfg)
+        {
+            string engine = cfg.EffectiveEngine;
+            WarmOne(cfg, engine);
+            if (engine == "google" && GoogleDown && cfg.Fallback && cfg.ActiveAi != null) WarmOne(cfg, cfg.ActiveAi);
+        }
+
+        static void WarmOne(Config cfg, string engine)
+        {
+            if (RecentlyUsed(engine, true)) return;
+            string host = engine == "google" ? "https://translate.googleapis.com/generate_204" : engine == "qwen" ? cfg.QwenBaseUrl : cfg.BaseUrl;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(engine == "google" ? new Uri(host) : new Uri(new Uri(host), "/"));
+                    req.Method = "HEAD";
+                    req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+                    req.Timeout = 6000;
+                    using (WebResponse resp = req.GetResponse()) { }
+                    if (engine == "google") googleDownUntil = DateTime.MinValue;
+                }
+                catch (WebException ex)
+                {
+                    // 没带 Key、也没指定要做什么，服务器回 401 或 404 是正常的：连接已经建好了
+                    if (ex.Response != null) { ex.Response.Close(); if (engine == "google") googleDownUntil = DateTime.MinValue; }
+                    else { lock (lastUse) lastUse.Remove(engine); if (engine == "google") NoteGoogle(ex); }
+                }
+                catch { }
+            });
+        }
+
+        // 谷歌刚刚连不上：接下来 3 分钟直接用 AI，不再每次都先干等 8 秒
+        static DateTime googleDownUntil = DateTime.MinValue;
+        public static bool GoogleDown { get { return DateTime.UtcNow < googleDownUntil; } }
+
+        static void NoteGoogle(WebException ex)
+        {
+            if (ex.Status == WebExceptionStatus.RequestCanceled) return;    // 是我们自己取消的
+            if (ex.Response == null) googleDownUntil = DateTime.UtcNow.AddMinutes(3);
+        }
+
         public static void Run(Config cfg, string engine, string text, bool toEnglish, bool malay, bool wordMode, Job job)
         {
             try
             {
+                RecentlyUsed(engine, true);
                 if (engine == "deepseek" || engine == "qwen") Chat(cfg, engine, text, toEnglish, malay, wordMode, job);
-                else Google(text, toEnglish, malay, wordMode, job);
+                else { Google(text, toEnglish, malay, wordMode, job); googleDownUntil = DateTime.MinValue; }
+                RecentlyUsed(engine, true);
             }
             catch (WebException ex)
             {
+                if (engine == "google") NoteGoogle(ex);
                 job.OnError(engine == "google" ? DescribeGoogleError(ex) : DescribeAiError(engine, ex));
             }
             catch (Exception ex)
@@ -633,21 +834,24 @@ namespace HuaciTranslator
             // 译成中文、但原文里夹着中文（框选截图时很常见）：自动识别会判成“已经是中文”而原样返回，所以指定源语言为英文
             if (!toEnglish && !malay)
                 foreach (char ch in text) if (IsCjk(ch)) { sl = "en"; break; }
-            StringBuilder all = new StringBuilder();
-            List<string> chunks = Chunk(text, 1800);
+            string head = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=" + sl + "&tl=" + tl +
+                          "&dt=t" + (wordMode ? "&dt=bd" : "") + "&dj=1&ie=UTF-8&oe=UTF-8&q=";
+            // 长文切成几段同时翻，再按顺序输出
+            List<Piece> chunks = Chunk(text, 1800);
+            Task<string>[] bodies = new Task<string>[chunks.Count];
+            SemaphoreSlim slots = new SemaphoreSlim(4);
+            for (int i = 0; i < chunks.Count && chunks.Count > 1; i++)
+            {
+                if (chunks[i].Text.Trim().Length == 0) continue;
+                string url = head + Uri.EscapeDataString(chunks[i].Text);
+                bodies[i] = Task.Run(delegate { slots.Wait(); try { return GoogleFetch(url, job); } finally { slots.Release(); } });
+                bodies[i].ContinueWith(delegate(Task<string> t) { Exception seen = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);   // 前面一段出错时，后面的错误不用再报
+            }
             for (int ci = 0; ci < chunks.Count; ci++)
             {
                 if (job.Cancelled()) return;
-                string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=" + sl + "&tl=" + tl +
-                             "&dt=t" + (wordMode ? "&dt=bd" : "") + "&dj=1&ie=UTF-8&oe=UTF-8&q=" + Uri.EscapeDataString(chunks[ci]);
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
-                req.Timeout = 8000;
-                req.ReadWriteTimeout = 15000;
-                string body;
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    body = sr.ReadToEnd();
+                if (chunks[ci].Text.Trim().Length == 0) { job.OnDelta(chunks[ci].Cont ? "" : "\n" + chunks[ci].Text.Trim(' ')); continue; }   // 只有空行，不用翻
+                string body = bodies[ci] == null ? GoogleFetch(head + Uri.EscapeDataString(chunks[ci].Text), job) : bodies[ci].GetAwaiter().GetResult();
                 if (body.TrimStart().StartsWith("<"))
                     throw new Exception("谷歌暂时限制了访问（请求太频繁），过一会再试，或换用 AI 翻译。");
 
@@ -684,11 +888,21 @@ namespace HuaciTranslator
                         }
                     }
                 }
-                if (ci > 0) all.Append("\n");
-                all.Append(sb.ToString());
-                job.OnDelta((ci > 0 ? "\n" : "") + sb.ToString());
+                // 同一段话被切开的，译文直接接上；原来就换行的，译文也换行
+                job.OnDelta((ci == 0 ? "" : !chunks[ci].Cont ? "\n" : toEnglish ? " " : "") + sb.ToString());
             }
             job.OnDone();
+        }
+
+        static string GoogleFetch(string url, Job job)
+        {
+            HttpWebRequest req = job.Track((HttpWebRequest)WebRequest.Create(url));
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+            req.Timeout = 8000;
+            req.ReadWriteTimeout = 15000;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
         }
 
         static string PosAbbr(string pos)
@@ -709,21 +923,48 @@ namespace HuaciTranslator
             }
         }
 
-        // 按行切块，避免网址过长
-        static List<string> Chunk(string text, int max)
+        class Piece
         {
-            List<string> r = new List<string>();
-            StringBuilder cur = new StringBuilder();
+            public string Text;
+            public bool Cont;      // 和前一块原本是同一行（太长才切开的）
+            public Piece(string text, bool cont) { Text = text; Cont = cont; }
+        }
+
+        // 切块，避免网址过长：先按行，一行太长就在句子结尾处切，不把句子拦腰切断
+        static List<Piece> Chunk(string text, int max)
+        {
+            List<Piece> r = new List<Piece>();
+            StringBuilder cur = null;           // 正在攒的一块，null = 还没开始
+            bool curCont = false;
             foreach (string line in text.Replace("\r\n", "\n").Split('\n'))
             {
                 string l = line;
-                while (l.Length > max) { if (cur.Length > 0) { r.Add(cur.ToString()); cur.Length = 0; } r.Add(l.Substring(0, max)); l = l.Substring(max); }
-                if (cur.Length + l.Length + 1 > max && cur.Length > 0) { r.Add(cur.ToString()); cur.Length = 0; }
-                if (cur.Length > 0) cur.Append('\n');
+                bool cont = false;
+                while (l.Length > max)
+                {
+                    if (cur != null) { r.Add(new Piece(cur.ToString(), curCont)); cur = null; }
+                    int cut = CutAt(l, max);
+                    r.Add(new Piece(l.Substring(0, cut), cont));
+                    l = l.Substring(cut);
+                    cont = true;
+                }
+                if (cur != null && cur.Length + l.Length + 1 > max) { r.Add(new Piece(cur.ToString(), curCont)); cur = null; }
+                if (cur == null) { cur = new StringBuilder(); curCont = cont; }
+                else cur.Append('\n');
                 cur.Append(l);
             }
-            if (cur.Length > 0) r.Add(cur.ToString());
+            if (cur != null) r.Add(new Piece(cur.ToString(), curCont));
             return r;
+        }
+
+        // 在 max 以内找最靠后的合适切点：句子结尾 > 逗号 > 空格 > 硬切
+        static int CutAt(string l, int max)
+        {
+            for (int i = max - 1; i >= max / 2; i--)
+                if ("。！？；!?;".IndexOf(l[i]) >= 0 || (l[i] == '.' && i + 1 < l.Length && l[i + 1] == ' ')) return i + 1;
+            for (int i = max - 1; i >= max / 2; i--) if ("，、,：:".IndexOf(l[i]) >= 0) return i + 1;
+            for (int i = max - 1; i >= max / 2; i--) if (char.IsWhiteSpace(l[i])) return i + 1;
+            return char.IsHighSurrogate(l[max - 1]) ? max - 1 : max;
         }
 
         static string DescribeGoogleError(WebException ex)
@@ -735,35 +976,48 @@ namespace HuaciTranslator
         }
 
         // ---------- 一次翻译多段（框选翻译用：每个表格单元格、标题各是一段）。失败返回 null 并给出 error
-        public static string[] TranslateList(Config cfg, string engine, List<string> items, bool toEnglish, bool malay, out string error)
+        public static string[] TranslateList(Config cfg, string engine, List<string> items, bool toEnglish, bool malay, Job outer, out string error)
         {
             error = null;
             try
             {
-                if (engine == "deepseek" || engine == "qwen") return ChatList(cfg, engine, items, toEnglish, malay);
-                return GoogleList(items, toEnglish, malay);
+                RecentlyUsed(engine, true);
+                if (engine == "deepseek" || engine == "qwen") return ChatList(cfg, engine, items, toEnglish, malay, outer);
+                string[] res = GoogleList(items, toEnglish, malay, outer);
+                googleDownUntil = DateTime.MinValue;
+                return res;
             }
-            catch (WebException ex) { error = engine == "google" ? DescribeGoogleError(ex) : DescribeAiError(engine, ex); }
+            catch (WebException ex)
+            {
+                if (engine == "google") NoteGoogle(ex);
+                error = engine == "google" ? DescribeGoogleError(ex) : DescribeAiError(engine, ex);
+            }
             catch (Exception ex) { error = "出错了：" + ex.Message; }
             return null;
         }
 
-        static string Collect(Action<Job> run)
+        // 借用外面那个 Job（可以随时取消），把输出收集成一整段
+        static string Collect(Job outer, Action<Job> run)
         {
             StringBuilder sb = new StringBuilder();
-            Job j = new Job();
-            j.OnDelta = delegate(string d) { sb.Append(d); };
-            j.OnDone = delegate { };
-            j.OnError = delegate(string e) { throw new Exception(e); };
-            j.Cancelled = delegate { return false; };
-            run(j);
+            int lines = 0;
+            outer.OnDelta = delegate(string d)
+            {
+                sb.Append(d);
+                int n = 0;
+                foreach (char ch in d) if (ch == '\n') n++;
+                if (n > 0 && outer.OnLine != null) outer.OnLine(lines += n);
+            };
+            outer.OnDone = delegate { };
+            outer.OnError = delegate(string e) { throw new Exception(e); };
+            run(outer);
             return sb.ToString();
         }
 
-        static string[] GoogleList(List<string> items, bool toEnglish, bool malay)
+        static string[] GoogleList(List<string> items, bool toEnglish, bool malay, Job outer)
         {
             // 每段一行，一次发出去；谷歌会保留换行，按行拆回来
-            string all = Collect(delegate(Job j) { Google(string.Join("\n", items.ToArray()), toEnglish, malay, false, j); });
+            string all = Collect(outer, delegate(Job j) { Google(string.Join("\n", items.ToArray()), toEnglish, malay, false, j); });
             string[] parts = all.Replace("\r", "").Split('\n');
             if (parts.Length == items.Count)
             {
@@ -775,12 +1029,12 @@ namespace HuaciTranslator
             for (int i = 0; i < items.Count; i++)
             {
                 string one = items[i];
-                res[i] = Collect(delegate(Job j) { Google(one, toEnglish, malay, false, j); }).Replace("\n", " ").Trim();
+                res[i] = Collect(outer, delegate(Job j) { Google(one, toEnglish, malay, false, j); }).Replace("\n", " ").Trim();
             }
             return res;
         }
 
-        static string[] ChatList(Config cfg, string engine, List<string> items, bool toEnglish, bool malay)
+        static string[] ChatList(Config cfg, string engine, List<string> items, bool toEnglish, bool malay, Job outer)
         {
             string system = toEnglish
                 ? "You are a professional translator. Each input line is a separate piece of text taken from a screenshot (a table cell, heading or paragraph) and starts with its number, like \"3. \". Translate every line into natural, concise English. Output exactly one line per input line, in the same order, each starting with the same number and \". \". Never merge, split or skip lines. Output nothing else."
@@ -789,7 +1043,7 @@ namespace HuaciTranslator
                   "把每一行翻译成自然、简洁的简体中文。输出的行数必须和输入相同、顺序相同，每行以相同的编号和“. ”开头。不要合并、拆分或跳过任何一行，专有名词和缩写保持原样，不要输出其他内容。";
             StringBuilder input = new StringBuilder();
             for (int i = 0; i < items.Count; i++) input.Append(i + 1).Append(". ").Append(items[i].Replace("\n", " ")).Append('\n');
-            string all = Collect(delegate(Job j) { ChatWith(cfg, engine, system, input.ToString(), j); });
+            string all = Collect(outer, delegate(Job j) { ChatWith(cfg, engine, system, input.ToString(), j); });
             string[] res = new string[items.Count];
             foreach (string raw in all.Replace("\r", "").Split('\n'))
             {
@@ -845,7 +1099,7 @@ namespace HuaciTranslator
             body["messages"] = new object[] { Msg("system", system), Msg("user", text) };
             byte[] payload = Encoding.UTF8.GetBytes(js.Serialize(body));
 
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create((qwen ? cfg.QwenBaseUrl : cfg.BaseUrl) + "/chat/completions");
+            HttpWebRequest req = job.Track((HttpWebRequest)WebRequest.Create((qwen ? cfg.QwenBaseUrl : cfg.BaseUrl) + "/chat/completions"));
             req.Method = "POST";
             req.ContentType = "application/json";
             req.Accept = "text/event-stream";
@@ -946,8 +1200,14 @@ namespace HuaciTranslator
             return words <= 3;
         }
 
-        // 返回 { 英式, 美式 }，查不到返回 null
-        public static string[] Lookup(string q)
+        public class Entry
+        {
+            public string Uk, Us;     // 音标，没有就是 null
+            public string Word;       // 词典里的标准写法（Stochastic → stochastic，NASA → NASA），取录音要用它
+        }
+
+        // 查不到这个词返回 null
+        public static Entry Lookup(string q)
         {
             string url = "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=" + Uri.EscapeDataString(q.Trim());
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
@@ -964,9 +1224,26 @@ namespace HuaciTranslator
             IList words = simple != null && simple.ContainsKey("word") ? simple["word"] as IList : null;
             Dictionary<string, object> w = words != null && words.Count > 0 ? words[0] as Dictionary<string, object> : null;
             if (w == null) return null;
-            string uk = First(w, "ukphone"), us = First(w, "usphone");
-            if (uk == null && us == null) return null;
-            return new string[] { uk, us };
+            Entry en = new Entry();
+            en.Word = w.ContainsKey("return-phrase") ? w["return-phrase"] as string : null;
+            if (string.IsNullOrEmpty(en.Word)) en.Word = null;
+            else if (Letters(en.Word) != Letters(q)) return null;      // 有道偶尔会答非所问（查 don't 返回别的词），不能拿来用
+            en.Uk = First(w, "ukphone"); en.Us = First(w, "usphone");
+            if (en.Uk == null && en.Us == null) en.Uk = en.Us = First(w, "phone");
+            return en;
+        }
+
+        static string Letters(string s)
+        {
+            StringBuilder b = new StringBuilder();
+            foreach (char ch in s) if (char.IsLetter(ch)) b.Append(char.ToLowerInvariant(ch));
+            return b.ToString();
+        }
+
+        // 句首大写的单词还原成小写再取录音（有道按词条存：Stochastic 会报错或给出合成音，stochastic 才是词典录音）；IT、NASA 这类缩写不动
+        public static string Plain(string s)
+        {
+            return s.Length <= 5 && s.ToUpperInvariant() == s ? s : s.ToLowerInvariant();
         }
 
         // 有的词有两种读法（如 ˈlaɪbrəri; ˈlaɪbri），只取第一种
@@ -986,100 +1263,150 @@ namespace HuaciTranslator
         [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
         static extern int mciSendString(string command, StringBuilder ret, int retLen, IntPtr callback);
 
-        static Control ui;
         static int seq;
         static object sapi;
         static string CacheDir { get { return Path.Combine(Path.GetTempPath(), "HuaciTranslator-voice"); } }
 
-        public static void Init(Control uiControl) { ui = uiControl; }
+        const string CachePrefix = "v2_";
 
-        static readonly Queue<string> queue = new Queue<string>();
-        static System.Windows.Forms.Timer poll;
-        static int pollSeq, gapTicks;
+        // 清理自己的录音缓存：旧版存的（首字母大写的词，存的可能是合成音）和两个月没更新的
+        static void CleanCache()
+        {
+            try
+            {
+                if (!Directory.Exists(CacheDir)) return;
+                foreach (string f in Directory.GetFiles(CacheDir))
+                    if (!Path.GetFileName(f).StartsWith(CachePrefix) || File.GetLastWriteTimeUtc(f) < DateTime.UtcNow.AddDays(-60))
+                        try { File.Delete(f); } catch { }
+            }
+            catch { }
+        }
 
-        // 在 UI 线程调用。types 依次播放：1 = 英式，2 = 美式（如 {1, 2} 先英后美）。
-        // 单词和短语用有道真人发音；取不到、或者是整句话时，用 Windows 自带的英文语音朗读
+        // 播放全在这个线程里做：第一次打开音频要 0.4 秒左右，放在界面线程里会让翻译框和鼠标一起卡住
+        static readonly System.Collections.Concurrent.BlockingCollection<Action> work = new System.Collections.Concurrent.BlockingCollection<Action>();
+
+        public static void Init()
+        {
+            Thread t = new Thread(delegate()
+            {
+                foreach (Action a in work.GetConsumingEnumerable())
+                    try { a(); } catch (Exception ex) { Log.Error("播放发音", ex); }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Name = "voice";
+            t.Start();
+            work.Add(CleanCache);
+        }
+
+        // types 依次播放：1 = 英式，2 = 美式（如 {1, 2} 先英后美）。
+        // 单词和短语用有道的录音；取不到、或者是整句话时，用 Windows 自带的英文语音朗读
         public static void Speak(string text, params int[] types)
         {
-            if (ui == null || string.IsNullOrEmpty(text) || types == null || types.Length == 0) return;
+            if (string.IsNullOrEmpty(text) || types == null || types.Length == 0) return;
             text = text.Trim();
             int my = Interlocked.Increment(ref seq);   // 新的朗读打断旧的
+            Task<string>[] files = new Task<string>[Phonetics.Eligible(text) ? types.Length : 0];
+            for (int i = 0; i < files.Length; i++) files[i] = Audio(text, types[i]);
+            work.Add(delegate { Session(my, text, files); });
+        }
+
+        // 有音标的翻译框一弹出来，就在后台把录音取好，按朗读时马上能出声
+        public static void Prefetch(string text, int[] types)
+        {
+            if (Phonetics.Eligible(text)) foreach (int t in types) Audio(text, t);
+        }
+
+        static void Session(int my, string text, Task<string>[] files)
+        {
             StopPlayback();
-            if (!Phonetics.Eligible(text)) { Safe(delegate { SapiSpeak(text); }); return; }
-            ThreadPool.QueueUserWorkItem(delegate
+            bool any = false;
+            foreach (Task<string> t in files)
             {
-                // 英式、美式分别下载；有道偶尔对其中一个报错，就只放拿到的那个，一个都没拿到才用 Windows 语音
-                List<string> files = new List<string>();
-                foreach (int t in types)
-                {
-                    try { string f = Fetch(text, t); if (f != null) files.Add(f); }
-                    catch (Exception ex) { Log.Error("下载发音（" + (t == 1 ? "英" : "美") + "）" + text, ex); }
-                }
-                if (files.Count == 0) files = null;
-                try
-                {
-                    ui.BeginInvoke((MethodInvoker)delegate
-                    {
-                        if (my != seq) return;   // 连按时只读最后一次
-                        Safe(delegate
-                        {
-                            if (files == null) { SapiSpeak(text); return; }
-                            foreach (string f in files) queue.Enqueue(f);
-                            PlayNext(my);
-                        });
-                    });
-                }
-                catch { }
-            });
+                while (!t.Wait(30)) if (my != seq) return;      // 连按时只读最后一次
+                if (my != seq) return;
+                if (t.Result == null) continue;                  // 这个口音没有录音，就只放另一个
+                if (any && !Pause(300, my)) return;              // 两遍之间停顿约 0.3 秒
+                if (PlayFile(t.Result)) { any = true; if (!WaitEnd(my)) return; }
+                else Log.Note("播放发音", "打不开音频文件 " + Path.GetFileName(t.Result));
+            }
+            if (!any && my == seq) SapiSpeak(text);
         }
 
-        static void Safe(MethodInvoker a)
+        static bool Pause(int ms, int my)
         {
-            try { a(); } catch (Exception ex) { Log.Error("播放发音", ex); }
+            for (int i = 0; i < ms; i += 30) { Thread.Sleep(30); if (my != seq) { StopPlayback(); return false; } }
+            return true;
         }
 
-        static void PlayNext(int my)
+        static bool WaitEnd(int my)
         {
-            if (my != seq) return;
-            bool played = false;
-            while (queue.Count > 0 && !played)   // 某个文件放不了，就接着放下一个
+            StringBuilder mode = new StringBuilder(32);
+            while (true)
             {
-                string f = queue.Dequeue();
-                played = PlayFile(f);
-                if (!played) Log.Error("播放发音", new Exception("打不开音频文件 " + Path.GetFileName(f)));
+                if (!Pause(30, my)) return false;
+                mode.Length = 0;
+                mciSendString("status huacivoice mode", mode, mode.Capacity, IntPtr.Zero);
+                if (mode.ToString() != "playing") return true;
             }
-            if (!played || queue.Count == 0) return;
-            if (poll == null)
-            {
-                poll = new System.Windows.Forms.Timer();
-                poll.Interval = 100;
-                poll.Tick += delegate
-                {
-                    StringBuilder mode = new StringBuilder(32);
-                    mciSendString("status huacivoice mode", mode, mode.Capacity, IntPtr.Zero);
-                    if (mode.ToString() == "playing") { gapTicks = 0; return; }
-                    if (++gapTicks < 3) return;          // 两遍之间停顿约 0.3 秒
-                    poll.Stop();
-                    Safe(delegate { PlayNext(pollSeq); });
-                };
-            }
-            pollSeq = my; gapTicks = 0;
-            poll.Start();
         }
 
         static void StopPlayback()
         {
-            queue.Clear();
-            if (poll != null) poll.Stop();
             mciSendString("close huacivoice", null, 0, IntPtr.Zero);
+            if (sapi != null) try { SapiSpeak(""); } catch { }
+        }
+
+        // ---- 录音：同一个词同一种口音只下载一次；有道明确说没有的，10 分钟内不再去问
+        static readonly Dictionary<string, Task<string>> audio = new Dictionary<string, Task<string>>();
+        static readonly Dictionary<string, DateTime> missing = new Dictionary<string, DateTime>();
+
+        // 返回本地文件路径，没有录音返回 null（不会抛错）
+        static Task<string> Audio(string text, int type)
+        {
+            string key = text + "|" + type;
+            lock (audio)
+            {
+                Task<string> t;
+                if (audio.TryGetValue(key, out t) && (!t.IsCompleted || (t.Result != null && File.Exists(t.Result)))) return t;
+                if (audio.Count > 300) audio.Clear();
+                t = Task.Run(delegate { return Find(text, type); });
+                audio[key] = t;
+                return t;
+            }
+        }
+
+        static string Find(string text, int type)
+        {
+            // 传进来的一般是词典里的标准写法（Polish 和 polish 读音不同，录音也不同），先按它取；没有再试小写
+            string lower = text.ToLowerInvariant();
+            foreach (string w in lower == text ? new string[] { text } : new string[] { text, lower })
+            {
+                string key = w + "|" + type;
+                lock (missing) { DateTime until; if (missing.TryGetValue(key, out until) && DateTime.UtcNow < until) continue; }
+                try
+                {
+                    string f = Fetch(w, type);
+                    if (f != null) return f;
+                }
+                catch (WebException ex)
+                {
+                    if (ex.Response == null) { Log.Note("下载发音", (type == 1 ? "英 " : "美 ") + w + "：" + ex.Message); return null; }   // 网络问题，下次再试
+                    ex.Response.Close();
+                }
+                catch (Exception ex) { Log.Error("下载发音 " + w, ex); return null; }
+                lock (missing) missing[key] = DateTime.UtcNow.AddMinutes(10);
+            }
+            return null;
         }
 
         static string Fetch(string text, int type)
         {
             Directory.CreateDirectory(CacheDir);
             StringBuilder name = new StringBuilder();
-            foreach (char ch in text.ToLowerInvariant()) name.Append(char.IsLetter(ch) ? ch : '_');
-            string stem = Path.Combine(CacheDir, name + "_" + type);
+            foreach (char ch in text) name.Append(char.IsLetter(ch) ? ch : '_');
+            // 大写的缩写（US、IT）和小写的单词（us、it）读音不同，分开存
+            string stem = Path.Combine(CacheDir, CachePrefix + name + (text == text.ToLowerInvariant() ? "_" : "_cap_") + type);
             // 有道大多返回 mp3，个别词（如 adaptation）返回的是 wav，按实际格式存扩展名，否则播放器打不开
             string mp3 = stem + ".mp3", wav = stem + ".wav";
             if (File.Exists(mp3) && IsWav(mp3)) { try { if (File.Exists(wav)) File.Delete(wav); File.Move(mp3, wav); } catch { } }
@@ -1102,10 +1429,10 @@ namespace HuaciTranslator
                     bool isWav = data.Length > 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
                                  data[8] == 'W' && data[9] == 'A' && data[10] == 'V' && data[11] == 'E';
                     string path = isWav ? wav : mp3;
-                    string tmp = path + ".part";
+                    string tmp = path + "." + Guid.NewGuid().ToString("N").Substring(0, 6) + ".part";
                     File.WriteAllBytes(tmp, data);
-                    if (File.Exists(path)) File.Delete(path);
-                    File.Move(tmp, path);
+                    try { if (File.Exists(path)) File.Delete(path); File.Move(tmp, path); }
+                    catch (IOException) { try { File.Delete(tmp); } catch { } if (!File.Exists(path)) throw; }   // 正在播放或刚被另一次下载写好
                     return path;
                 }
             }
@@ -1154,10 +1481,7 @@ namespace HuaciTranslator
             t.InvokeMember("Speak", Call, null, sapi, new object[] { text, 1 | 2 });   // 异步 + 打断上一次
         }
 
-        public static void Stop()
-        {
-            try { mciSendString("close huacivoice", null, 0, IntPtr.Zero); } catch { }
-        }
+        public static void Stop() { Interlocked.Increment(ref seq); }      // 正在放的那一遍会在 0.03 秒内停下
     }
 
     class Theme
@@ -1208,6 +1532,23 @@ namespace HuaciTranslator
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct GuiThreadInfo { public int Size, Flags; public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret; public int L, T, R, B; }
+        [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+
+        // 鼠标正被本程序的窗口占着：在译文里拖着选字、拖出了边框，或者右键菜单开着。这时鼠标按在框外，不算“点了别处”
+        public static bool HoldsMouse()
+        {
+            GuiThreadInfo gi = new GuiThreadInfo();
+            gi.Size = Marshal.SizeOf(typeof(GuiThreadInfo));
+            return GetGUIThreadInfo(GetCurrentThreadId(), ref gi) && (gi.Capture != IntPtr.Zero || (gi.Flags & (0x4 | 0x10)) != 0 /*菜单打开中*/);
+        }
+
+        // 等屏幕把刚才的变化（比如隐藏窗口）真正画出来，截图前用
+        public static void WaitPainted() { try { DwmFlush(); } catch { } }
+
         // 某个点是否在任意一块显示器的工作区内（外接屏拔掉后，原来的坐标就不在了）
         public static bool OnAnyScreen(Point p)
         {
@@ -1239,6 +1580,18 @@ namespace HuaciTranslator
             p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
             p.CloseFigure();
             return p;
+        }
+
+        // 窗口属于哪个程序（小写、不带 .exe）
+        public static string ProcessOf(IntPtr h)
+        {
+            try
+            {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                using (Process p = Process.GetProcessById((int)pid)) return p.ProcessName.ToLowerInvariant();
+            }
+            catch { return ""; }
         }
 
         public static string ClassOf(IntPtr h)
@@ -1324,6 +1677,67 @@ namespace HuaciTranslator
         }
     }
 
+    // 显示译文的文本框：先在内存里画好，再一次贴上屏幕。系统文本框是先擦白、再写字，译文一段段出来时会一闪一闪
+    class SmoothBox : TextBox
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct PaintStruct { public IntPtr Dc; public int Erase, L, T, R, B, Restore, IncUpdate; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] Reserved; }
+        [DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr h, out PaintStruct ps);
+        [DllImport("user32.dll")] static extern bool EndPaint(IntPtr h, ref PaintStruct ps);
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x14 /*WM_ERASEBKGND*/) { m.Result = new IntPtr(1); return; }
+            if (m.Msg == 0x205 /*WM_RBUTTONUP*/)
+            {
+                // 右键菜单开着的时候，翻译框可能已经被关掉了（比如点了别的软件），这时不能再碰这个控件，否则会报错
+                DefWndProc(ref m);
+                if (!IsDisposed && IsHandleCreated) Capture = false;
+                return;
+            }
+            if (m.Msg == 0x0F /*WM_PAINT*/ && m.WParam == IntPtr.Zero && ClientSize.Width > 0 && ClientSize.Height > 0)
+            {
+                PaintStruct ps;
+                IntPtr dc = BeginPaint(Handle, out ps);
+                try
+                {
+                    using (BufferedGraphics buf = BufferedGraphicsManager.Current.Allocate(dc, ClientRectangle))
+                    {
+                        buf.Graphics.Clear(BackColor);
+                        IntPtr mem = buf.Graphics.GetHdc();
+                        try
+                        {
+                            Message p = Message.Create(Handle, 0x318 /*WM_PRINTCLIENT*/, mem, new IntPtr(4 /*PRF_CLIENT*/));
+                            DefWndProc(ref p);
+                        }
+                        finally { buf.Graphics.ReleaseHdc(mem); }
+                        buf.Render(dc);
+                    }
+                }
+                finally { EndPaint(Handle, ref ps); }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        // 换掉文字，但保持滚动位置和选中的部分：译文还在往外出时，也能往下滚着看、选中复制
+        public void SetSmooth(string t)
+        {
+            if (Text == t) return;
+            if (!IsHandleCreated) { Text = t; return; }
+            int top = Win.SendMessage(Handle, 0xCE /*EM_GETFIRSTVISIBLELINE*/, IntPtr.Zero, IntPtr.Zero).ToInt32();
+            int start = SelectionStart, len = SelectionLength;
+            Win.SendMessage(Handle, 0x0B /*WM_SETREDRAW*/, IntPtr.Zero, IntPtr.Zero);
+            Text = t;
+            if (start + len > 0) { start = Math.Min(start, t.Length); Select(start, Math.Min(len, t.Length - start)); }
+            int now = Win.SendMessage(Handle, 0xCE, IntPtr.Zero, IntPtr.Zero).ToInt32();
+            if (now != top) Win.SendMessage(Handle, 0xB6 /*EM_LINESCROLL*/, IntPtr.Zero, new IntPtr(top - now));
+            Win.SendMessage(Handle, 0x0B, new IntPtr(1), IntPtr.Zero);
+            Invalidate();
+        }
+    }
+
     // ---------------------------------------------------------------- 译文浮窗
     class Popup : Form
     {
@@ -1331,9 +1745,10 @@ namespace HuaciTranslator
         float s;
         readonly int fontSize;
         readonly Label dir, note;
-        readonly TextBox box;
-        readonly Pill gBtn, dBtn, copyBtn, closeBtn, lockBtn;
-        readonly System.Windows.Forms.Timer clickWatch, fade;
+        readonly SmoothBox box;
+        readonly Pill gBtn, dBtn, copyBtn, retryBtn, closeBtn, lockBtn;
+        readonly System.Windows.Forms.Timer clickWatch, fade, flush;
+        bool dirty;          // 有新到的译文还没画出来
         readonly StringBuilder sb = new StringBuilder();
         string dirText;
         bool dwmRounded, armed;
@@ -1346,9 +1761,10 @@ namespace HuaciTranslator
         public volatile bool IsGone;
         public volatile int Generation;
         public event Action<string> EngineRequested;
+        public event Action RetryRequested;             // 翻译失败后点了“重试”
         public event Action<bool, Point> LockChanged;   // 点了锁定/解锁，或锁定状态下拖到了新位置
-        public event Action<int> SpeakRequested;
-        public event Action SpeakAllRequested;          // 翻译框有焦点时按空格：英式、美式依次读        // 点了发音按钮：1 = 英式，2 = 美式
+        public event Action<int> SpeakRequested;        // 点了发音按钮：1 = 英式，2 = 美式
+        public event Action SpeakAllRequested;          // 翻译框有焦点时按空格：英式、美式依次读
         readonly List<Pill> phoneBtns = new List<Pill>();
         readonly List<int> phoneTypes = new List<int>();
         public string SpeakText;                         // 可以朗读的英文（单词/短语），null 表示没有
@@ -1395,10 +1811,14 @@ namespace HuaciTranslator
             dBtn = new Pill(Config.AiName(ai), th, small);
             dBtn.Visible = ai != null;
             copyBtn = new Pill("复制", th, small);
+            retryBtn = new Pill("重试", th, small);
+            retryBtn.Active = true;
+            retryBtn.Visible = false;
+            retryBtn.Click += delegate { if (RetryRequested != null) RetryRequested(); };
             closeBtn = new Pill("✕", th, small);
             lockBtn = new Pill("锁定", th, small);
             SyncLockBtn();
-            foreach (Pill p in new Pill[] { gBtn, dBtn, copyBtn, closeBtn, lockBtn }) p.FitWidth(s);
+            foreach (Pill p in AllPills()) p.FitWidth(s);
             closeBtn.Width = closeBtn.Height;
             lockBtn.Click += delegate
             {
@@ -1415,7 +1835,7 @@ namespace HuaciTranslator
             copyBtn.Click += delegate { CopyResult(); };
             closeBtn.Click += delegate { Close(); };
 
-            box = new TextBox();
+            box = new SmoothBox();
             box.Multiline = true;
             box.ReadOnly = true;
             box.BorderStyle = BorderStyle.None;
@@ -1433,7 +1853,7 @@ namespace HuaciTranslator
             note.Visible = false;
             note.MouseDown += StartDrag;
 
-            Controls.AddRange(new Control[] { dir, lockBtn, gBtn, dBtn, copyBtn, closeBtn, box, note });
+            Controls.AddRange(new Control[] { dir, lockBtn, gBtn, dBtn, copyBtn, retryBtn, closeBtn, box, note });
 
             KeyDown += delegate(object o, KeyEventArgs e)
             {
@@ -1448,7 +1868,17 @@ namespace HuaciTranslator
             clickWatch.Interval = 80;
             clickWatch.Tick += delegate
             {
-                if (armed && !moving && !locked && Control.MouseButtons != MouseButtons.None && !Bounds.Contains(Cursor.Position)) Close();
+                if (armed && !moving && !locked && Control.MouseButtons != MouseButtons.None && !Bounds.Contains(Cursor.Position) && !Win.HoldsMouse()) Close();
+            };
+
+            // 译文一段段到达时，最多每 50 毫秒重画一次
+            flush = new System.Windows.Forms.Timer();
+            flush.Interval = 50;
+            flush.Tick += delegate
+            {
+                if (!dirty) { flush.Stop(); return; }
+                dirty = false;
+                SetBody(sb.ToString());
             };
 
             fade = new System.Windows.Forms.Timer();
@@ -1459,10 +1889,39 @@ namespace HuaciTranslator
                 if (o >= 1) { Opacity = 1; fade.Stop(); } else Opacity = o;
             };
 
-            SetBody("", false);
+            SetBody("");
         }
 
+        Pill[] AllPills() { return new Pill[] { gBtn, dBtn, copyBtn, retryBtn, closeBtn, lockBtn }; }
+
         // ---- 公开接口
+        public string BaseNote;      // 每次翻译都要显示的提示（比如“文字太长，只翻译前面一部分”）
+        public Job Job;              // 正在进行的翻译
+        public void AddNote(string msg) { SetNote(string.IsNullOrEmpty(BaseNote) ? msg : BaseNote + "\r\n" + msg); }
+        int expectW, expectH;        // 预计的大小
+        int holdH;                   // 重新翻译期间保持原来的高度，不先缩成一行再长回来
+        bool placed;                 // 已经选好位置
+        int topY;
+
+        // 按原文长度估计译文有多大，一开始就用合适的宽度、放在合适的位置。
+        // 否则译文一段段出来时，窗口会一路变宽，长到屏幕底边时还会突然跳到鼠标上方去
+        public void Expect(string src, bool toEnglish, bool wordMode)
+        {
+            float em = fontSize * 96f / 72f * s;            // 一个汉字的宽度
+            float full = 480 * s - 2 * P - 6 * s;
+            float longest = 0;
+            int lines = 0;
+            foreach (string l in src.Split('\n'))
+            {
+                float w = l.Trim().Length * em * (toEnglish ? 1.6f : 0.36f);   // 英文 100 个字母约译成 36 个汉字；1 个汉字约译成 3 个多字母
+                longest = Math.Max(longest, w);
+                lines += Math.Max(1, (int)Math.Ceiling(w / full));
+            }
+            if (wordMode) lines = Math.Max(lines, 5);
+            expectW = longest > full ? (int)(480 * s) : 0;
+            expectH = 2 * P + HeaderH + (int)(4 * s) + (SpeakText != null ? (int)(33 * s) : 0) + Math.Min((int)(360 * s), lines * box.Font.Height + (int)(4 * s));
+        }
+
         public void ShowAt(Point p)
         {
             anchor = p;
@@ -1487,7 +1946,9 @@ namespace HuaciTranslator
             noActivate = locked && fixedMode;
             // 锁定时直接显示，不做淡入，连续划词时翻译框不闪
             Opacity = locked && fixedMode ? 1 : 0;
+            jobWidth = expectW;
             Relayout();
+            placed = true;
             Show();
             if (!noActivate)
             {
@@ -1509,12 +1970,14 @@ namespace HuaciTranslator
             dBtn.Active = engine != "google";
             gBtn.Invalidate(); dBtn.Invalidate();
             sb.Length = 0;
-            jobWidth = 0;
-            copyBtn.Visible = false;
+            flush.Stop(); dirty = false;
+            holdH = placed && Generation > 1 ? box.Height : 0;
+            jobWidth = expectW;
+            copyBtn.Visible = retryBtn.Visible = false;
             dir.Text = dirText + " · 翻译中…";
             box.ForeColor = th.Text;
-            SetNote(null);
-            SetBody("", false);
+            SetNote(BaseNote);
+            SetBody("");
             return Generation;
         }
 
@@ -1522,25 +1985,34 @@ namespace HuaciTranslator
         {
             if (IsGone || gen != Generation) return;
             sb.Append(piece);
-            SetBody(sb.ToString(), false);
+            if (flush.Enabled) { dirty = true; return; }
+            SetBody(sb.ToString());        // 第一段马上显示
+            flush.Start();
         }
 
         public void Finish(int gen)
         {
             if (IsGone || gen != Generation) return;
+            flush.Stop(); dirty = false; holdH = 0;
             dir.Text = dirText;
-            if (sb.Length == 0) { SetBody("（没有返回译文）", false); return; }
+            if (sb.ToString().Trim().Length == 0) { retryBtn.Visible = true; SetBody("（没有返回译文）"); return; }
             copyBtn.Text = "复制";
+            copyBtn.FitWidth(s);
             copyBtn.Visible = true;
-            SetBody(sb.ToString().Trim(), true);
+            SetBody(sb.ToString().Trim());
+            // 最后一行只剩一个字（常常是个孤零零的句号）时，把窗口加宽一个字，让它回到上一行
+            int em = (int)(fontSize * 96f / 72f * s * 1.1f);
+            if (box.ScrollBars == ScrollBars.None && BodyHeight(jobWidth + em) < BodyHeight(jobWidth)) { jobWidth += em; Relayout(); }
         }
 
         public void Fail(int gen, string msg, bool warnOnly)
         {
             if (IsGone || gen != Generation) return;
+            flush.Stop(); dirty = false; holdH = 0;
             dir.Text = dirText;
             box.ForeColor = warnOnly ? th.Warn : th.Error;
-            SetBody(msg, true);
+            retryBtn.Visible = !warnOnly;
+            SetBody(msg);
         }
 
         public void SetDirection(string direction)
@@ -1587,7 +2059,7 @@ namespace HuaciTranslator
             Font small = Win.UiFont(9f, s, FontStyle.Regular);
             Font = small;
             dir.Font = small; note.Font = small;
-            foreach (Pill p in new Pill[] { gBtn, dBtn, copyBtn, closeBtn, lockBtn }) { p.Font = small; p.FitWidth(s); }
+            foreach (Pill p in AllPills()) { p.Font = small; p.FitWidth(s); }
             closeBtn.Width = closeBtn.Height;
             box.Font = Win.UiFont(fontSize, s, FontStyle.Regular);
             if (phoneBtns.Count > 0)
@@ -1679,26 +2151,33 @@ namespace HuaciTranslator
         }
 
         // ---- 布局
-        void SetBody(string text, bool final)
+        void SetBody(string text)
         {
-            string t = text.Replace("\r\n", "\n").Replace("\n", "\r\n");
-            box.Text = t.Length == 0 ? "" : t;
-            if (final) box.Select(0, 0);
+            box.SetSmooth(text.Replace("\r\n", "\n").Replace("\n", "\r\n"));
             Relayout();
+        }
+
+        const TextFormatFlags WrapFlags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPadding;
+
+        // 窗口宽 W 时，译文折行后有多高
+        int BodyHeight(int W)
+        {
+            string t = box.Text.Length == 0 ? "…" : box.Text;
+            return TextRenderer.MeasureText(t, box.Font, new Size(W - 2 * P - (int)(6 * s), int.MaxValue), WrapFlags).Height + (int)(4 * s);
         }
 
         void Relayout()
         {
             int p = P;
-            const TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPadding;
             string t = box.Text.Length == 0 ? "…" : box.Text;
 
             int minW = (int)(330 * s), maxW = (int)(480 * s);
             int natural = TextRenderer.MeasureText(t, box.Font).Width;
             int W = Math.Max(minW, Math.Min(maxW, natural + 2 * p + (int)(12 * s)));
-            // 顶栏放得下：方向文字 + 各个按钮
+            // 顶栏放得下：方向文字 + 各个按钮（“复制”和“重试”不会同时出现，共用一个位置）
+            Pill extra = retryBtn.Visible ? retryBtn : copyBtn;
             int headerNeed = 2 * p + dir.PreferredWidth + lockBtn.Width + gBtn.Width + (dBtn.Visible ? dBtn.Width : 0) + closeBtn.Width +
-                             (copyBtn.Visible ? copyBtn.Width + (int)(8 * s) : 0) + (int)(24 * s);
+                             (extra.Visible ? extra.Width + (int)(8 * s) : 0) + (int)(24 * s);
             if (W < headerNeed) W = headerNeed;
             int phoneNeed = 2 * p;
             foreach (Pill b in phoneBtns) phoneNeed += b.Width + (int)(8 * s);
@@ -1707,16 +2186,16 @@ namespace HuaciTranslator
             jobWidth = W;
 
             int textW = W - 2 * p;
-            int textH = TextRenderer.MeasureText(t, box.Font, new Size(textW - (int)(6 * s), int.MaxValue), flags).Height + (int)(4 * s);
+            int textH = BodyHeight(W);
             int maxH = (int)(360 * s);
             box.ScrollBars = textH > maxH ? ScrollBars.Vertical : ScrollBars.None;
-            textH = Math.Min(textH, maxH);
+            textH = Math.Max(holdH, Math.Min(textH, maxH));
 
             // 顶栏
             int y0 = p - (int)(4 * s);
             closeBtn.Location = new Point(W - p - closeBtn.Width + (int)(6 * s), y0);
             int x = closeBtn.Left - (int)(2 * s);
-            if (copyBtn.Visible) { copyBtn.Location = new Point(x - copyBtn.Width, y0); x = copyBtn.Left - (int)(8 * s); }
+            if (extra.Visible) { extra.Location = new Point(x - extra.Width, y0); x = extra.Left - (int)(8 * s); }
             if (dBtn.Visible)
             {
                 dBtn.Location = new Point(x - dBtn.Width, y0);
@@ -1737,35 +2216,40 @@ namespace HuaciTranslator
             y += textH;
             if (note.Visible)
             {
-                int nh = TextRenderer.MeasureText(note.Text, note.Font, new Size(textW, int.MaxValue), flags).Height;
+                int nh = TextRenderer.MeasureText(note.Text, note.Font, new Size(textW, int.MaxValue), WrapFlags).Height;
                 note.Bounds = new Rectangle(p, y + (int)(6 * s), textW, nh + 2);
                 y = note.Bottom;
             }
-            Size = new Size(W, y + p);
-            if (!dwmRounded && IsHandleCreated) ApplyRegion();
-            Reposition();
+            // 大小和位置一次改好，不分两步
+            Size size = new Size(W, y + p);
+            Point at = moving ? Location : Place(size);     // 拖动中由系统决定位置
+            if (size != Size || at != Location)
+            {
+                SetBounds(at.X, at.Y, size.Width, size.Height);
+                if (!dwmRounded && IsHandleCreated) ApplyRegion();
+            }
             Invalidate();
         }
 
-        void Reposition()
+        Point Place(Size sz)
         {
-            if (moving) return;   // 拖动中由系统决定位置
             if (fixedMode)
             {
                 // 停在固定位置；内容变长超出屏幕时往回收，但不改动记住的位置
-                Rectangle fa = Screen.FromRectangle(new Rectangle(fixedPos, Size)).WorkingArea;
-                int fx = Math.Max(fa.Left, Math.Min(fixedPos.X, fa.Right - Width));
-                int fy = Math.Max(fa.Top, Math.Min(fixedPos.Y, fa.Bottom - Height));
-                Location = new Point(fx, fy);
-                return;
+                Rectangle fa = Screen.FromRectangle(new Rectangle(fixedPos, sz)).WorkingArea;
+                return new Point(Math.Max(fa.Left, Math.Min(fixedPos.X, fa.Right - sz.Width)), Math.Max(fa.Top, Math.Min(fixedPos.Y, fa.Bottom - sz.Height)));
             }
             Rectangle wa = Screen.FromPoint(anchor).WorkingArea;
-            int x = anchor.X + (int)(4 * s), y = anchor.Y + (int)(18 * s);
-            if (x + Width > wa.Right) x = wa.Right - Width - 8;
-            if (y + Height > wa.Bottom) y = anchor.Y - Height - (int)(12 * s);
-            if (x < wa.Left) x = wa.Left + 8;
-            if (y < wa.Top) y = wa.Top + 8;
-            Location = new Point(x, y);
+            if (!placed)
+            {
+                // 按预计的最终高度选：鼠标下方放得下就放下方，否则放上方，都放不下就贴着屏幕底边。之后只往下长，不再换地方
+                int h = Math.Min(wa.Height, Math.Max(sz.Height, expectH));
+                int below = anchor.Y + (int)(18 * s), above = anchor.Y - h - (int)(12 * s);
+                topY = below + h <= wa.Bottom ? below : above >= wa.Top ? above : wa.Bottom - h;
+            }
+            int x = anchor.X + (int)(4 * s);
+            if (x + sz.Width > wa.Right) x = wa.Right - sz.Width - 8;
+            return new Point(Math.Max(wa.Left + 8, x), Math.Max(wa.Top, Math.Min(topY, wa.Bottom - sz.Height)));
         }
 
         void ApplyRegion()
@@ -1821,6 +2305,7 @@ namespace HuaciTranslator
             tips.Dispose();
             clickWatch.Stop(); clickWatch.Dispose();
             fade.Stop(); fade.Dispose();
+            flush.Stop(); flush.Dispose();
             base.OnFormClosed(e);
         }
     }
@@ -1832,6 +2317,7 @@ namespace HuaciTranslator
         float s;
         readonly System.Windows.Forms.Timer life;
         bool hover, dwmRounded;
+        bool working;                // 点过了，正在取词：显示“…”，免得以为没点上
         public event EventHandler Pressed;
 
         public FloatButton()
@@ -1852,8 +2338,9 @@ namespace HuaciTranslator
             MouseLeave += delegate { hover = false; RestartLife(1500); Invalidate(); };
             MouseUp += delegate(object o, MouseEventArgs e)
             {
-                if (e.Button != MouseButtons.Left) return;
-                HideNow();
+                if (e.Button != MouseButtons.Left || working) return;
+                working = true;
+                Refresh();
                 if (Pressed != null) Pressed(this, EventArgs.Empty);
             };
         }
@@ -1862,6 +2349,7 @@ namespace HuaciTranslator
 
         public void ShowNear(Point p)
         {
+            working = false;
             Theme now = Theme.Current();
             th.Accent = now.Accent; th.AccentHover = now.AccentHover; th.Dark = now.Dark;
             // 不同显示器缩放不同：按鼠标所在屏重新算按钮大小
@@ -1888,7 +2376,7 @@ namespace HuaciTranslator
             RestartLife(3500);
         }
 
-        public void HideNow() { life.Stop(); hover = false; if (Visible) Hide(); }
+        public void HideNow() { life.Stop(); hover = working = false; if (Visible) Hide(); }
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -1924,12 +2412,14 @@ namespace HuaciTranslator
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             Color fg = th.Dark ? Color.FromArgb(32, 33, 36) : Color.White;
             using (Font f = Win.UiFont(11f, s, FontStyle.Bold))
-                TextRenderer.DrawText(g, "译", f, ClientRectangle, fg,
+                TextRenderer.DrawText(g, working ? "…" : "译", f, ClientRectangle, fg,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
     }
 
     // ---------------------------------------------------------------- 全局鼠标监听：判断“刚选中了文字”
+    // 监听放在单独的线程里：鼠标每动一下，系统都要等这个线程处理完才移动指针。
+    // 以前和界面共用一个线程，界面忙的时候（打开音频、截图、读剪贴板），整个系统的鼠标会跟着卡住。
     class SelectionWatcher : IDisposable
     {
         delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
@@ -1937,29 +2427,55 @@ namespace HuaciTranslator
         [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
         [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+        [StructLayout(LayoutKind.Sequential)] struct CursorInfo { public int Size, Flags; public IntPtr Cursor; public int X, Y; }
+        [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo ci);
+        [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr inst, IntPtr id);
 
         readonly HookProc proc;   // 保持引用，防止被回收
         readonly Control invoker;
+        readonly List<IntPtr> resizeCursors = new List<IntPtr>();
+        Control pump;             // 监听线程自己的消息窗口
         IntPtr hook;
         Point downPt, lastUpPt;
         int lastUpTick;
         bool downOk;
 
+        public int Downs;                                   // 按下过几次左键（用来判断双击后有没有接着点第三下）
         public event Action<Point> MouseDown;
-        public event Action<Point> SelectionLikely;
+        public event Action<Point, bool> SelectionLikely;   // 位置；true = 双击选词，false = 拖选
 
         public SelectionWatcher(Control uiInvoker)
         {
             invoker = uiInvoker;
             proc = Callback;
-            hook = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, proc, GetModuleHandle(null), 0);
+            for (int id = 32642; id <= 32646; id++) resizeCursors.Add(LoadCursor(IntPtr.Zero, new IntPtr(id)));   // 五种“调整大小 / 移动”光标
+            ManualResetEvent ready = new ManualResetEvent(false);
+            Thread t = new Thread(delegate()
+            {
+                pump = new Control();
+                pump.CreateControl();
+                IntPtr h = pump.Handle;
+                hook = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, proc, GetModuleHandle(null), 0);
+                ready.Set();
+                // 万一监听被 Windows 悄悄摘掉，“译”按钮就再也不出来了，所以每 30 秒重新挂一次（很轻量，用户无感）
+                System.Windows.Forms.Timer again = new System.Windows.Forms.Timer();
+                again.Interval = 30000;
+                again.Tick += delegate { try { Rehook(); } catch (Exception ex) { Log.Error("重挂监听", ex); } };
+                again.Start();
+                Application.Run();
+                if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+            });
+            t.IsBackground = true;
+            t.Priority = ThreadPriority.AboveNormal;
+            t.Name = "mouse";
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            ready.WaitOne(3000);
         }
 
         public bool Ok { get { return hook != IntPtr.Zero; } }
 
-        // 程序卡住超过约 1 秒时，Windows 会悄悄摘掉全局鼠标监听，“译”按钮就再也不出来了。
-        // 所以定期重新挂一次（很轻量，用户无感）。
-        public void Rehook()
+        void Rehook()
         {
             IntPtr fresh = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, proc, GetModuleHandle(null), 0);
             if (fresh == IntPtr.Zero) return;
@@ -1977,31 +2493,33 @@ namespace HuaciTranslator
 
         void Handle(int code, IntPtr w, IntPtr l)
         {
-            if (code >= 0)
+            if (code < 0) return;
+            int msg = w.ToInt32();
+            if (msg != 0x201 && msg != 0x202) return;
+            if ((Marshal.ReadInt32(l, 12) & 1) != 0) return;     // 忽略程序模拟的点击
+            Point pt = new Point(Marshal.ReadInt32(l, 0), Marshal.ReadInt32(l, 4));
+            int tick = Environment.TickCount;
+            if (msg == 0x201)
             {
-                int msg = w.ToInt32();
-                if (msg == 0x201 || msg == 0x202)
-                {
-                    Point pt = new Point(Marshal.ReadInt32(l, 0), Marshal.ReadInt32(l, 4));
-                    int flags = Marshal.ReadInt32(l, 12);
-                    if ((flags & 1) == 0)  // 忽略程序模拟的点击
-                    {
-                        int tick = Environment.TickCount;
-                        try
-                        {
-                            if (msg == 0x201) invoker.BeginInvoke((MethodInvoker)delegate { OnDown(pt); });
-                            else invoker.BeginInvoke((MethodInvoker)delegate { OnUp(pt, tick); });
-                        }
-                        catch { }
-                    }
-                }
+                bool resizing = ResizeCursor();
+                invoker.BeginInvoke((MethodInvoker)delegate { OnDown(pt, resizing); });
             }
+            else invoker.BeginInvoke((MethodInvoker)delegate { OnUp(pt, tick); });
         }
 
-        void OnDown(Point pt)
+        // 按下时鼠标是“调整大小 / 移动”的样子：在拖分隔条、拖窗口边，不是在选文字
+        bool ResizeCursor()
         {
+            CursorInfo ci = new CursorInfo();
+            ci.Size = Marshal.SizeOf(typeof(CursorInfo));
+            return GetCursorInfo(ref ci) && resizeCursors.Contains(ci.Cursor);
+        }
+
+        void OnDown(Point pt, bool resizing)
+        {
+            Downs++;
             downPt = pt;
-            downOk = IsTextishTarget(pt);
+            downOk = !resizing && IsTextishTarget(pt);
             if (MouseDown != null) MouseDown(pt);
         }
 
@@ -2011,7 +2529,7 @@ namespace HuaciTranslator
             bool dbl = tick - lastUpTick <= (int)Win.GetDoubleClickTime() &&
                        Math.Abs(pt.X - lastUpPt.X) <= 4 && Math.Abs(pt.Y - lastUpPt.Y) <= 4;
             lastUpPt = pt; lastUpTick = tick;
-            if (downOk && (drag || dbl) && SelectionLikely != null) SelectionLikely(pt);
+            if (downOk && (drag || dbl) && SelectionLikely != null) SelectionLikely(pt, dbl && !drag);
         }
 
         // 只在“普通内容区”里拖选时才出按钮：排除标题栏/边框、桌面、任务栏、资源管理器文件列表、本程序自己的窗口
@@ -2034,7 +2552,81 @@ namespace HuaciTranslator
 
         public void Dispose()
         {
-            if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+            try { if (pump != null && pump.IsHandleCreated) pump.BeginInvoke((MethodInvoker)delegate { Application.ExitThread(); }); } catch { }
+        }
+    }
+
+    // ---------------------------------------------------------------- 框选翻译：一块屏幕的截图
+    // 存两份：原样的和压暗的。拖框时直接用系统的快速贴图拼出画面，不用每动一下都重新混合一遍半透明
+    sealed class ScreenShot : IDisposable
+    {
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+        [DllImport("gdi32.dll")] static extern bool PatBlt(IntPtr dc, int x, int y, int w, int h, uint rop);
+        [StructLayout(LayoutKind.Sequential, Pack = 1)] struct Blend { public byte Op, Flags, Alpha, Format; }
+        [DllImport("msimg32.dll")] static extern bool AlphaBlend(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, Blend b);
+        const uint Copy = 0x00CC0020, Black = 0x00000042;
+
+        public readonly Rectangle Bounds;      // 在虚拟桌面上的位置（物理像素）
+        IntPtr bright, dim, bmBright, bmDim, oldBright, oldDim;
+
+        public ScreenShot(Rectangle b)
+        {
+            Bounds = b;
+            IntPtr scr = GetDC(IntPtr.Zero);
+            try
+            {
+                bright = CreateCompatibleDC(scr); bmBright = CreateCompatibleBitmap(scr, b.Width, b.Height);
+                dim = CreateCompatibleDC(scr); bmDim = CreateCompatibleBitmap(scr, b.Width, b.Height);
+                if (bmBright == IntPtr.Zero || bmDim == IntPtr.Zero) throw new Exception("内存不够，截不了图。");
+                oldBright = SelectObject(bright, bmBright);
+                oldDim = SelectObject(dim, bmDim);
+                if (!BitBlt(bright, 0, 0, b.Width, b.Height, scr, b.X, b.Y, Copy)) throw new Exception("现在不能截图（锁屏或系统权限窗口打开时会这样）。");
+                PatBlt(dim, 0, 0, b.Width, b.Height, Black);
+                Blend f = new Blend(); f.Alpha = 135;          // 亮度压到 53%
+                AlphaBlend(dim, 0, 0, b.Width, b.Height, bright, 0, 0, b.Width, b.Height, f);
+            }
+            catch { Dispose(); throw; }
+            finally { ReleaseDC(IntPtr.Zero, scr); }
+        }
+
+        // 把 part 这一块画到 g 上：整体压暗，选中的部分保持原样
+        public void Draw(Graphics g, Rectangle part, Rectangle selected)
+        {
+            IntPtr h = g.GetHdc();
+            try
+            {
+                BitBlt(h, part.X, part.Y, part.Width, part.Height, dim, part.X, part.Y, Copy);
+                Rectangle s = Rectangle.Intersect(part, selected);
+                if (s.Width > 0 && s.Height > 0) BitBlt(h, s.X, s.Y, s.Width, s.Height, bright, s.X, s.Y, Copy);
+            }
+            finally { g.ReleaseHdc(h); }
+        }
+
+        public Bitmap Crop(Rectangle r)
+        {
+            Bitmap b = new Bitmap(r.Width, r.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                IntPtr h = g.GetHdc();
+                try { BitBlt(h, 0, 0, r.Width, r.Height, bright, r.X, r.Y, Copy); }
+                finally { g.ReleaseHdc(h); }
+            }
+            return b;
+        }
+
+        public void Dispose()
+        {
+            if (bright != IntPtr.Zero) { if (oldBright != IntPtr.Zero) SelectObject(bright, oldBright); DeleteDC(bright); bright = IntPtr.Zero; }
+            if (dim != IntPtr.Zero) { if (oldDim != IntPtr.Zero) SelectObject(dim, oldDim); DeleteDC(dim); dim = IntPtr.Zero; }
+            if (bmBright != IntPtr.Zero) { DeleteObject(bmBright); bmBright = IntPtr.Zero; }
+            if (bmDim != IntPtr.Zero) { DeleteObject(bmDim); bmDim = IntPtr.Zero; }
         }
     }
 
@@ -2046,7 +2638,7 @@ namespace HuaciTranslator
         static Action<Bitmap, Rectangle> onDone;
         static bool finished;
 
-        readonly Bitmap shot;          // 这块屏幕的截图
+        readonly ScreenShot shot;      // 这块屏幕的截图
         readonly Rectangle screen;     // 这块屏幕在虚拟桌面上的位置（物理像素）
         readonly float sc;
         Point start;
@@ -2062,17 +2654,12 @@ namespace HuaciTranslator
             if (Active) return;
             onDone = done;
             finished = false;
-            List<KeyValuePair<Rectangle, Bitmap>> shots = new List<KeyValuePair<Rectangle, Bitmap>>();
-            foreach (Screen scr in Screen.AllScreens)   // 先把所有屏幕截下来，再盖遮罩
+            List<ScreenShot> shots = new List<ScreenShot>();
+            try { foreach (Screen scr in Screen.AllScreens) shots.Add(new ScreenShot(scr.Bounds)); }   // 先把所有屏幕截下来，再盖遮罩
+            catch { foreach (ScreenShot x in shots) x.Dispose(); throw; }
+            foreach (ScreenShot x in shots)
             {
-                Rectangle b = scr.Bounds;
-                Bitmap bmp = new Bitmap(b.Width, b.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
-                shots.Add(new KeyValuePair<Rectangle, Bitmap>(b, bmp));
-            }
-            foreach (KeyValuePair<Rectangle, Bitmap> kv in shots)
-            {
-                RegionPicker f = new RegionPicker(kv.Key, kv.Value);
+                RegionPicker f = new RegionPicker(x);
                 all.Add(f);
                 f.Show();
             }
@@ -2092,9 +2679,9 @@ namespace HuaciTranslator
             if (cb != null) cb(crop, where);
         }
 
-        RegionPicker(Rectangle screenBounds, Bitmap screenShot)
+        RegionPicker(ScreenShot screenShot)
         {
-            screen = screenBounds;
+            screen = screenShot.Bounds;
             shot = screenShot;
             sc = Win.ScaleAt(new Point(screen.Left + screen.Width / 2, screen.Top + screen.Height / 2));
             FormBorderStyle = FormBorderStyle.None;
@@ -2140,8 +2727,20 @@ namespace HuaciTranslator
         {
             if (!dragging) return;
             int x1 = Math.Max(0, Math.Min(ClientSize.Width, e.X)), y1 = Math.Max(0, Math.Min(ClientSize.Height, e.Y));
+            Rectangle old = sel;
             sel = Rectangle.FromLTRB(Math.Min(start.X, x1), Math.Min(start.Y, y1), Math.Max(start.X, x1), Math.Max(start.Y, y1));
-            Invalidate();
+            if (sel == old) return;
+            // 只重画选框附近变了的部分；刚开始拖时要擦掉顶上的提示，整屏画一次
+            if (Empty(old) || Empty(sel)) Invalidate(); else Invalidate(Rectangle.Union(Touched(old), Touched(sel)));
+        }
+
+        static bool Empty(Rectangle r) { return r.Width <= 0 || r.Height <= 0; }
+
+        // 画一个选框会动到的范围：边框，加上旁边的尺寸文字
+        Rectangle Touched(Rectangle r)
+        {
+            int m = (int)(4 * sc), label = (int)(32 * sc);
+            return Rectangle.FromLTRB(r.Left - m, r.Top - label, Math.Max(r.Right, r.Left + (int)(160 * sc)) + m, r.Bottom + label);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -2149,22 +2748,18 @@ namespace HuaciTranslator
             if (e.Button != MouseButtons.Left || !dragging) return;
             dragging = false;
             if (sel.Width < 8 || sel.Height < 8) { sel = Rectangle.Empty; Invalidate(); return; }   // 只是点了一下，继续等拖框
-            Rectangle r = Rectangle.Intersect(sel, new Rectangle(Point.Empty, shot.Size));
-            Bitmap crop = shot.Clone(r, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            Rectangle r = Rectangle.Intersect(sel, new Rectangle(Point.Empty, screen.Size));
+            Bitmap crop = shot.Crop(r);
             Finish(crop, new Rectangle(screen.Left + r.Left, screen.Top + r.Top, r.Width, r.Height));
         }
+
+        protected override void OnPaintBackground(PaintEventArgs e) { }     // OnPaint 会画满，不用先刷底色
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.DrawImage(shot, new Rectangle(0, 0, shot.Width, shot.Height));
-            using (Region dim = new Region(ClientRectangle))
-            using (SolidBrush shade = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
-            {
-                if (sel.Width > 0 && sel.Height > 0) dim.Exclude(sel);
-                g.FillRegion(shade, dim);
-            }
-            if (sel.Width > 0 && sel.Height > 0)
+            shot.Draw(g, e.ClipRectangle, sel);
+            if (!Empty(sel))
             {
                 using (Pen pen = new Pen(Color.FromArgb(37, 99, 235), Math.Max(2f, 2f * sc)))
                     g.DrawRectangle(pen, sel);
@@ -2225,7 +2820,7 @@ namespace HuaciTranslator
         }
 
         // 等待 WinRT 的异步操作（不依赖只在 Windows SDK 里才有的 Windows.winmd）
-        static Task<T> Await<T>(Windows.Foundation.IAsyncOperation<T> op)
+        public static Task<T> Await<T>(Windows.Foundation.IAsyncOperation<T> op)
         {
             TaskCompletionSource<T> tcs = new TaskCompletionSource<T>();
             op.Completed = delegate(Windows.Foundation.IAsyncOperation<T> o, Windows.Foundation.AsyncStatus st)
@@ -2269,6 +2864,8 @@ namespace HuaciTranslator
             return Layout(Analyze(src));
         }
 
+        static volatile bool enlargeFirst;      // 上一次框选的是中文或很小的字，需要放大了才认得准
+
         // 在后台线程调用。返回识别出的行（坐标是截图里的像素），表格的不同列会拆成不同的行
         public static List<Line> Analyze(Bitmap src)
         {
@@ -2279,41 +2876,82 @@ namespace HuaciTranslator
                 if (any == null) throw new Exception("这台电脑没有安装可用的 Windows 文字识别语言包（设置 → 时间和语言 → 语言 里添加英语或中文）。");
                 en = any;
             }
-            int k;
             Pix pix = new Pix(src);
-            using (Bitmap bmp = Prepare(src, out k))
+            // 一般先按原尺寸认：很快，还能看出有没有中文、字有多大。上一次需要放大，这一次就直接放大了认
+            bool enlarge = enlargeFirst;
+            int k;
+            Windows.Media.Ocr.OcrResult[] r;
+            using (Bitmap bmp = Prepare(src, enlarge, out k)) r = Recognize(bmp, zh, en);
+            List<Line> zhLines = Lines(r[0], k, pix), enLines = Lines(r[1], k, pix);
+            bool anyZh = zhLines.Exists(delegate(Line l) { return IsZhLine(l.Text); });
+            // 英文字高 13 像素以上，放大与否认得一样准（高分屏上基本都是）；更小的英文、所有中文，放大 2 倍更准
+            enlargeFirst = anyZh || en == null || enLines.Count == 0 || WordHeight(r[1]) < 13 * k;
+            if (enlargeFirst && !enlarge)
             {
-                Windows.Graphics.Imaging.SoftwareBitmap sb = ToSoftwareBitmap(bmp);
-                List<Line> zhLines = zh != null ? Lines(Await(zh.RecognizeAsync(sb)).GetAwaiter().GetResult(), k, pix) : new List<Line>();
-                List<Line> enLines = en != null ? Lines(Await(en.RecognizeAsync(sb)).GetAwaiter().GetResult(), k, pix) : new List<Line>();
-                int zhCount = 0;
-                foreach (Line l in zhLines) if (IsZhLine(l.Text)) zhCount++;
-                // 没有中文：直接用英文识别器（认英文更准）
-                if (zhCount == 0) return MergeRows(enLines.Count > 0 ? enLines : zhLines, pix);
-                // 有中文：以中文识别器为准（它能认中英文），其中英文的行换成英文识别器认出的同一行
-                //（中文识别器读英文时偶尔会把字母认成一个汉字，比如 IT → 仃）
-                for (int i = 0; i < zhLines.Count; i++)
+                int k2;
+                using (Bitmap bmp = Prepare(src, true, out k2))
                 {
-                    Line l = zhLines[i];
-                    if (IsZhLine(l.Text)) continue;
-                    Line best = null; float bestOverlap = 0;
-                    foreach (Line e in enLines)
+                    if (k2 > k)
                     {
-                        float ov = Math.Min(l.Bottom, e.Bottom) - Math.Max(l.Top, e.Top);
-                        float hov = Math.Min(l.Right, e.Right) - Math.Max(l.Left, e.Left);
-                        if (ov > 0.5f * Math.Min(l.H, e.H) && hov > 0 && ov > bestOverlap) { best = e; bestOverlap = ov; }
+                        r = Recognize(bmp, anyZh || en == null || enLines.Count == 0 ? zh : null, en);
+                        List<Line> z2 = Lines(r[0], k2, pix), e2 = Lines(r[1], k2, pix);
+                        if (z2.Count > 0) zhLines = z2;
+                        if (e2.Count > 0) enLines = e2;
+                        anyZh = anyZh || z2.Exists(delegate(Line l) { return IsZhLine(l.Text); });
                     }
-                    if (best != null && !IsZhLine(best.Text)) zhLines[i] = best;
                 }
-                return MergeRows(zhLines, pix);
+            }
+            // 没有中文：直接用英文识别器（认英文更准）
+            if (!anyZh) return MergeRows(enLines.Count > 0 ? enLines : zhLines, pix);
+            // 有中文：以中文识别器为准（它能认中英文），其中英文的行换成英文识别器认出的同一行
+            //（中文识别器读英文时偶尔会把字母认成一个汉字，比如 IT → 仃）
+            for (int i = 0; i < zhLines.Count; i++)
+            {
+                Line l = zhLines[i];
+                if (IsZhLine(l.Text)) continue;
+                Line best = null; float bestOverlap = 0;
+                foreach (Line e in enLines)
+                {
+                    float ov = Math.Min(l.Bottom, e.Bottom) - Math.Max(l.Top, e.Top);
+                    float hov = Math.Min(l.Right, e.Right) - Math.Max(l.Left, e.Left);
+                    if (ov > 0.5f * Math.Min(l.H, e.H) && hov > 0 && ov > bestOverlap) { best = e; bestOverlap = ov; }
+                }
+                if (best != null && !IsZhLine(best.Text)) zhLines[i] = best;
+            }
+            return MergeRows(zhLines, pix);
+        }
+
+        // 几个识别器同时认同一张图；没有的识别器（null）结果也是 null
+        static Windows.Media.Ocr.OcrResult[] Recognize(Bitmap bmp, params Windows.Media.Ocr.OcrEngine[] engines)
+        {
+            using (Windows.Graphics.Imaging.SoftwareBitmap sb = ToSoftwareBitmap(bmp))
+            {
+                Task<Windows.Media.Ocr.OcrResult>[] t = new Task<Windows.Media.Ocr.OcrResult>[engines.Length];
+                for (int i = 0; i < t.Length; i++)
+                    t[i] = engines[i] == null ? Task.FromResult<Windows.Media.Ocr.OcrResult>(null) : Await(engines[i].RecognizeAsync(sb));
+                Task.WaitAll(t);
+                Windows.Media.Ocr.OcrResult[] r = new Windows.Media.Ocr.OcrResult[t.Length];
+                for (int i = 0; i < t.Length; i++) r[i] = t[i].Result;
+                return r;
             }
         }
 
-        // 屏幕上的字通常偏小，放大 2 倍识别更准
-        static Bitmap Prepare(Bitmap src, out int k)
+        // 所有词的高度的中位数（像素），没有词返回 0
+        static double WordHeight(Windows.Media.Ocr.OcrResult r)
+        {
+            List<double> h = new List<double>();
+            if (r != null) foreach (Windows.Media.Ocr.OcrLine l in r.Lines) foreach (Windows.Media.Ocr.OcrWord w in l.Words) h.Add(w.BoundingRect.Height);
+            h.Sort();
+            return h.Count == 0 ? 0 : h[h.Count / 2];
+        }
+
+        // 给识别器用的图：原尺寸，或者放大 2 倍（图太大就不放大，k 返回实际倍数）
+        static Bitmap Prepare(Bitmap src, bool enlarge, out int k)
         {
             int max = (int)Windows.Media.Ocr.OcrEngine.MaxImageDimension;
-            k = (src.Width * 2 <= max && src.Height * 2 <= max && (long)src.Width * src.Height <= 4000000L) ? 2 : 1;
+            k = enlarge && src.Width * 2 <= max && src.Height * 2 <= max && (long)src.Width * src.Height <= 4000000L ? 2 : 1;
+            if (k == 1 && src.Width <= max && src.Height <= max)
+                return src.Clone(new Rectangle(0, 0, src.Width, src.Height), System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             int w = Math.Min(src.Width * k, max), h = Math.Min(src.Height * k, max);
             Bitmap b = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(b))
@@ -2338,7 +2976,6 @@ namespace HuaciTranslator
                 Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied);
         }
 
-        // OCR 的行 → 我们的行。同一行里词与词之间空得很开（表格的两列被认成一行）时拆开
         // 截图的像素：用来判断两段文字之间的空隙里有没有东西（没认出来的字、代码块），还是真的空着（表格的两列）
         class Pix
         {
@@ -2378,6 +3015,7 @@ namespace HuaciTranslator
         static List<Line> Lines(Windows.Media.Ocr.OcrResult r, int k, Pix pix)
         {
             List<Line> list = new List<Line>();
+            if (r == null) return list;
             foreach (Windows.Media.Ocr.OcrLine ol in r.Lines)
             {
                 List<OWord> ws = new List<OWord>();
@@ -2957,7 +3595,7 @@ namespace HuaciTranslator
         bool showOrig;
         readonly Rectangle at;
         readonly RegionBar bar;
-        public event Action TextModeRequested;
+        public event Action TextModeRequested, RetryRequested;
         public string CopyText;
 
         public RegionOverlay(Bitmap crop, Rectangle where, Theme th)
@@ -2979,6 +3617,7 @@ namespace HuaciTranslator
                 try { Clipboard.SetText(CopyText); bar.Flash("已复制"); } catch { }
             };
             bar.TextClicked += delegate { if (TextModeRequested != null) TextModeRequested(); };
+            bar.RetryClicked += delegate { if (RetryRequested != null) RetryRequested(); };
             bar.CloseClicked += delegate { Close(); };
             bar.Clicked += delegate { if (!IsDisposed) { Win.SetForegroundWindow(Handle); Activate(); } };   // 点完工具条，键盘焦点还给译文窗口（Esc、空格才有效）
             KeyDown += delegate(object o, KeyEventArgs e)
@@ -3032,14 +3671,29 @@ namespace HuaciTranslator
             bar.Location = new Point(x, y);
         }
 
-        public void SetStatus(string text, bool error) { bar.SetStatus(text, error); PlaceBar(); }
+        // hasText：已经识别出文字，可以点“文字版”；failed：翻译失败，可以点“重试”
+        public void SetStatus(string text, bool error, bool hasText, bool failed)
+        {
+            bar.SetButtons(false, hasText, failed);
+            bar.SetStatus(text, error);
+            PlaceBar();
+        }
+
+        // 没什么可看的（比如没识别到文字）：提示停留一会儿自己关掉
+        public void CloseSoon(int ms)
+        {
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = ms;
+            t.Tick += delegate { t.Stop(); t.Dispose(); if (!IsDisposed) Close(); };
+            t.Start();
+        }
 
         public void SetTranslated(Bitmap rendered, string status)
         {
             if (trans != null) trans.Dispose();
             trans = rendered;
             showOrig = false;
-            bar.SetReady();
+            bar.SetButtons(true, true, false);
             bar.SetStatus(status, false);
             PlaceBar();
             Invalidate();
@@ -3080,8 +3734,8 @@ namespace HuaciTranslator
         readonly float sc;
         readonly Font font;
         readonly Label status;
-        readonly Pill origBtn, copyBtn, textBtn, closeBtn;
-        public event Action OrigClicked, CopyClicked, TextClicked, CloseClicked, Clicked;
+        readonly Pill origBtn, copyBtn, textBtn, retryBtn, closeBtn;
+        public event Action OrigClicked, CopyClicked, TextClicked, RetryClicked, CloseClicked, Clicked;
         readonly System.Windows.Forms.Timer flashTimer = new System.Windows.Forms.Timer();
         string lastStatus = "";
 
@@ -3099,14 +3753,15 @@ namespace HuaciTranslator
             status.Font = font;
             status.ForeColor = th.Sub;
             status.BackColor = th.Bg;
-            status.Text = "正在识别和翻译…";
+            status.Text = "正在识别文字…";
             Controls.Add(status);
             origBtn = new Pill("看原文", th, font); origBtn.Click += delegate { if (OrigClicked != null) OrigClicked(); };
             copyBtn = new Pill("复制译文", th, font); copyBtn.Click += delegate { if (CopyClicked != null) CopyClicked(); };
             textBtn = new Pill("文字版", th, font); textBtn.Click += delegate { if (TextClicked != null) TextClicked(); };
-            closeBtn = new Pill("×", th, font); closeBtn.Click += delegate { if (CloseClicked != null) CloseClicked(); };
-            origBtn.Visible = copyBtn.Visible = false;
-            foreach (Pill p in new Pill[] { origBtn, copyBtn, textBtn, closeBtn })
+            retryBtn = new Pill("重试", th, font); retryBtn.Active = true; retryBtn.Click += delegate { if (RetryClicked != null) RetryClicked(); };
+            closeBtn = new Pill("✕", th, font); closeBtn.Click += delegate { if (CloseClicked != null) CloseClicked(); };
+            origBtn.Visible = copyBtn.Visible = textBtn.Visible = retryBtn.Visible = false;
+            foreach (Pill p in new Pill[] { origBtn, copyBtn, retryBtn, textBtn, closeBtn })
             {
                 p.FitWidth(sc);
                 p.Click += delegate { if (Clicked != null && !IsDisposed) Clicked(); };
@@ -3116,7 +3771,7 @@ namespace HuaciTranslator
             KeyDown += delegate(object o, KeyEventArgs e) { if (e.KeyCode == Keys.Escape && CloseClicked != null) CloseClicked(); };
             flashTimer.Interval = 1200;
             flashTimer.Tick += delegate { flashTimer.Stop(); status.Text = lastStatus; Relayout(); };
-            Relayout();
+            SetButtons(false, false, false);
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -3140,9 +3795,9 @@ namespace HuaciTranslator
             Size ts = TextRenderer.MeasureText(status.Text, font);
             status.Location = new Point(x, (h - ts.Height) / 2);
             x += ts.Width + (int)(10 * sc);
-            foreach (Pill p in new Pill[] { origBtn, copyBtn, textBtn, closeBtn })
+            foreach (Pill p in new Pill[] { origBtn, copyBtn, retryBtn, textBtn, closeBtn })
             {
-                if (!p.Visible) continue;
+                if (!shown.Contains(p)) continue;
                 p.Location = new Point(x, (h - p.Height) / 2);
                 x += p.Width + gap;
             }
@@ -3158,7 +3813,21 @@ namespace HuaciTranslator
             Relayout();
         }
 
-        public void SetReady() { origBtn.Visible = copyBtn.Visible = true; Relayout(); }
+        // 窗口还没显示时，控件的 Visible 总是 false，所以自己记着哪些按钮要排进去
+        readonly List<Pill> shown = new List<Pill>();
+
+        public void SetButtons(bool ready, bool hasText, bool failed)
+        {
+            shown.Clear();
+            origBtn.Visible = copyBtn.Visible = ready;
+            retryBtn.Visible = failed;
+            textBtn.Visible = hasText;
+            if (ready) { shown.Add(origBtn); shown.Add(copyBtn); }
+            if (failed) shown.Add(retryBtn);
+            if (hasText) shown.Add(textBtn);
+            shown.Add(closeBtn);
+            Relayout();
+        }
 
         public void SetOrig(bool on) { origBtn.Active = on; origBtn.Text = on ? "看译文" : "看原文"; origBtn.FitWidth(sc); Relayout(); }
 
@@ -3194,7 +3863,9 @@ namespace HuaciTranslator
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = "HuaciTranslator";
 
-        readonly System.Windows.Forms.Timer rehook;
+        FileSystemWatcher configWatch;
+        readonly System.Windows.Forms.Timer configTimer = new System.Windows.Forms.Timer();
+        int configTries;
 
         public TrayApp(bool restarted)
         {
@@ -3204,7 +3875,7 @@ namespace HuaciTranslator
 
             invoker = new Control();
             invoker.CreateControl();
-            Speaker.Init(invoker);
+            Speaker.Init();
 
             ContextMenuStrip menu = new ContextMenuStrip();
             silentItem = new ToolStripMenuItem("静默模式（暂停划词翻译）");
@@ -3288,23 +3959,51 @@ namespace HuaciTranslator
             {
                 if (floatBtn.Visible && !floatBtn.Bounds.Contains(p)) floatBtn.HideNow();
             };
-            watcher.SelectionLikely += delegate(Point p)
+            watcher.SelectionLikely += delegate(Point p, bool dbl)
             {
                 if (busy || cfg.Silent) return;
                 if (current != null && !current.IsGone && current.Bounds.Contains(p)) return;
-                if (cfg.LockPosition) { AutoTranslate(); return; }   // 锁定时：划词直接翻译，不用再点“译”
+                if (cfg.LockPosition) { AutoTranslate(dbl); return; }   // 锁定时：划词直接翻译，不用再点“译”
                 if (!cfg.SelectionButton) return;
                 floatBtn.ShowNear(p);
+                Translator.Warm(cfg);       // 趁用户还没点，先把到翻译服务器的连接建好
             };
 
-            // 每 30 秒重新挂一次鼠标监听，防止被系统悄悄摘掉
-            rehook = new System.Windows.Forms.Timer();
-            rehook.Interval = 30000;
-            rehook.Tick += delegate { try { watcher.Rehook(); } catch (Exception ex) { Log.Error("重挂监听", ex); } };
-            rehook.Start();
-
             Reload(false, restarted);
+            WatchConfig();
         }
+
+        // 配置文件一保存就自动生效（程序自己改的不算）
+        void WatchConfig()
+        {
+            configTimer.Interval = 400;     // 编辑器保存时会连着写好几下，等它写完
+            configTimer.Tick += delegate
+            {
+                configTimer.Stop();
+                Config now = Config.Load();
+                // 文件正被占用、或刚清空还没写完：沿用现在的设置，过一会儿再读，别把 Key 和热键当成没填
+                if (!now.FromFile) { if (++configTries < 20) configTimer.Start(); return; }
+                configTries = 0;
+                if (now.Signature != cfg.Signature) Reload(true);
+            };
+            try
+            {
+                configWatch = new FileSystemWatcher(Config.Dir, Path.GetFileName(Config.FilePath));
+                configWatch.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size;
+                FileSystemEventHandler changed = delegate
+                {
+                    try { invoker.BeginInvoke((MethodInvoker)delegate { configTries = 0; configTimer.Stop(); configTimer.Start(); }); } catch { }
+                };
+                configWatch.Changed += changed;
+                configWatch.Created += changed;
+                configWatch.Renamed += delegate(object o, RenamedEventArgs e) { changed(o, e); };
+                configWatch.EnableRaisingEvents = true;
+            }
+            catch (Exception ex) { configWatch = null; Log.Error("监视配置文件", ex); }
+        }
+
+        bool readOnlyWarned;
+        const string ReadOnlyHint = "程序所在的文件夹不能写入，设置没法保存。请退出后把整个文件夹移到别处（例如 D:\\HuaciTranslator）再运行。";
 
         void SyncMenu()
         {
@@ -3321,6 +4020,11 @@ namespace HuaciTranslator
             regionItem.ShortcutKeyDisplayString = cfg.RegionHotkey;
             autoStartItem.Checked = IsAutoStart();
             tray.Icon = cfg.Silent ? IconSilent : IconOn;
+            if (!Config.Writable && !readOnlyWarned)
+            {
+                readOnlyWarned = true;
+                tray.ShowBalloonTip(8000, "划词翻译", ReadOnlyHint, ToolTipIcon.Warning);
+            }
             string t = "划词翻译 · " + (cfg.Silent ? "静默中（双击图标恢复）" : Config.AiName(cfg.EffectiveEngine));
             if (!cfg.Silent && cfg.Hotkey.Length > 0) t += " · " + cfg.Hotkey;
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
@@ -3426,6 +4130,7 @@ namespace HuaciTranslator
             cfg = Config.Load();
             string err = null;
             err = ApplyHotkey();
+            if (!Config.Writable) err = ReadOnlyHint;
             SyncMenu();
             string how = cfg.SelectionButton ? "选中文字后点旁边的“译”按钮" : "选中文字后按热键";
             if (cfg.SelectionButton && cfg.Hotkey.Length > 0) how += "，或按 " + cfg.Hotkey;
@@ -3438,7 +4143,7 @@ namespace HuaciTranslator
             else if (!watcher.Ok && cfg.SelectionButton)
                 tray.ShowBalloonTip(5000, "划词翻译", "“译”按钮功能启动失败，请先用热键翻译。", ToolTipIcon.Warning);
             else if (announce)
-                tray.ShowBalloonTip(3000, "划词翻译", "配置已加载。" + how + "。", ToolTipIcon.Info);
+                tray.ShowBalloonTip(3000, "划词翻译", "新的配置已生效。" + how + "。", ToolTipIcon.Info);
             else
                 tray.ShowBalloonTip(3000, "划词翻译 已启动", how + "即可翻译。", ToolTipIcon.None);
         }
@@ -3448,6 +4153,7 @@ namespace HuaciTranslator
             if (busy || cfg.Silent) return;
             busy = true;
             floatBtn.HideNow();
+            Translator.Warm(cfg);
             try
             {
                 Point at = Cursor.Position;
@@ -3459,16 +4165,20 @@ namespace HuaciTranslator
         }
 
         string lastAutoText;
+        int autoSeq;
 
         // 锁定状态下划词即译：直接取选中文字，显示在锁定位置
-        async void AutoTranslate()
+        async void AutoTranslate(bool dbl)
         {
-            if (busy) return;
-            busy = true;
+            int my = ++autoSeq, downs = watcher.Downs;
             floatBtn.HideNow();
+            Translator.Warm(cfg);
+            // 等目标软件把选区更新完。双击后多等一会儿：可能还要点第三下选中整段，这时抢着取词会打断它
+            await Task.Delay(dbl ? 280 : 60);
+            if (my != autoSeq || busy || (dbl && watcher.Downs != downs)) return;
+            busy = true;
             try
             {
-                await Task.Delay(60);   // 等目标软件把选区更新完
                 string text = await SelectionGrabber.GrabAsync();
                 text = text == null ? "" : text.Trim();
                 if (text.Length == 0) return;   // 没选中东西（比如只是拖了一下），什么都不做
@@ -3483,7 +4193,7 @@ namespace HuaciTranslator
 
         async void OnFloatPressed(object sender, EventArgs e)
         {
-            if (busy) return;
+            if (busy) { floatBtn.HideNow(); return; }
             busy = true;
             try
             {
@@ -3492,7 +4202,7 @@ namespace HuaciTranslator
                 Start(text, at);
             }
             catch (Exception ex) { Log.Error("翻译", ex); }
-            finally { busy = false; }
+            finally { busy = false; floatBtn.HideNow(); }   // 取词时按钮显示“…”，翻译框出来了再收起
         }
 
         // 框选翻译：拖框 → Windows OCR 识别 → 照常翻译（锁定时显示在锁定位置，否则显示在选区左下角）
@@ -3500,10 +4210,11 @@ namespace HuaciTranslator
         {
             if (busy || RegionPicker.Active) return;
             if (!fromMenu && cfg.Silent) return;
-            floatBtn.HideNow();
+            Translator.Warm(cfg);
+            if (floatBtn.Visible) { floatBtn.HideNow(); Win.WaitPainted(); }   // 别把“译”按钮截进去
             if (fromMenu) await Task.Delay(250);   // 等托盘菜单消失，别把菜单截进去
             try { RegionPicker.Pick(OnRegionPicked); }
-            catch (Exception ex) { Log.Error("框选截图", ex); }
+            catch (Exception ex) { Log.Error("框选截图", ex); tray.ShowBalloonTip(3000, "划词翻译", ex.Message, ToolTipIcon.Warning); }
         }
 
         RegionOverlay regionOverlay;
@@ -3511,43 +4222,37 @@ namespace HuaciTranslator
         async void OnRegionPicked(Bitmap crop, Rectangle where)
         {
             if (crop == null) return;   // 取消了
-            if (busy) { crop.Dispose(); return; }
-            busy = true;
+            if (regionOverlay != null && !regionOverlay.IsDisposed) regionOverlay.Close();
+            if (current != null && !current.IsDisposed && !cfg.LockPosition) current.Close();
+            Bitmap work = crop.Clone(new Rectangle(Point.Empty, crop.Size), crop.PixelFormat);   // 后台识别、作画用副本，界面上显示的那张不动
+            RegionOverlay ov = new RegionOverlay(crop, where, Theme.Current());
+            regionOverlay = ov;
+            ov.FormClosed += delegate { if (regionOverlay == ov) regionOverlay = null; };
+            ov.Show();                  // 一松手就在原处显示“正在识别文字…”，不让人对着没动静的屏幕干等
+
             List<ScreenOcr.Line> lines = null;
             string err = null;
-            try { lines = await Task.Run(delegate { return ScreenOcr.Analyze(crop); }); }
-            catch (Exception ex) { err = ex.Message; Log.Error("文字识别", ex); }
-            finally { busy = false; }
-            if (err != null) { crop.Dispose(); tray.ShowBalloonTip(5000, "划词翻译", "文字识别失败：" + err, ToolTipIcon.Warning); return; }
-            string text = ScreenOcr.Layout(lines);
+            try { lines = await Task.Run(delegate { return ScreenOcr.Analyze(work); }); }
+            catch (Exception ex) { err = ex.GetBaseException().Message; Log.Error("文字识别", ex); }
+            if (ov.IsDisposed) { work.Dispose(); return; }      // 没等识别完就关掉了
+            string text = err == null ? ScreenOcr.Layout(lines) : "";
             if (text.Length == 0)
             {
-                crop.Dispose();
-                tray.ShowBalloonTip(3000, "划词翻译", "框选的区域里没有识别到文字。", ToolTipIcon.Info);
+                work.Dispose();
+                ov.SetStatus(err == null ? "没有识别到文字。把页面放大一点，或把框画紧一点再试" : "文字识别失败：" + err, true, false, false);
+                ov.CloseSoon(err == null ? 3000 : 8000);
                 return;
             }
-            cfg = Config.Load();
             List<ScreenOcr.Block> blocks = ScreenOcr.Blocks(lines);
             // 只框了一个词或一小段：用翻译框（有音标、词典释义）
             if (!cfg.RegionOverlay || (blocks.Count == 1 && text.Length <= 40))
             {
-                crop.Dispose();
+                work.Dispose();
                 Start(text, new Point(where.Left, where.Bottom));
+                ov.Close();
                 return;
             }
-            ShowRegionOverlay(crop, where, text, blocks);
-        }
-
-        async void ShowRegionOverlay(Bitmap crop, Rectangle where, string text, List<ScreenOcr.Block> blocks)
-        {
-            if (regionOverlay != null && !regionOverlay.IsDisposed) regionOverlay.Close();
-            if (current != null && !current.IsDisposed && !cfg.LockPosition) current.Close();
-            Bitmap work = new Bitmap(crop);   // 后台作画用副本，界面上显示的那张不动
-            RegionOverlay ov = new RegionOverlay(crop, where, Theme.Current());
-            regionOverlay = ov;
-            ov.TextModeRequested += delegate { ov.Close(); Start(text, new Point(where.Left, where.Bottom)); };
-            ov.FormClosed += delegate { if (regionOverlay == ov) regionOverlay = null; };
-            ov.Show();
+            ov.TextModeRequested += delegate { Start(text, new Point(where.Left, where.Bottom)); ov.Close(); };
 
             bool toEn = Translator.ToEnglish(text);
             bool malay = !toEn && Translator.IsMalay(text);
@@ -3557,38 +4262,62 @@ namespace HuaciTranslator
                 b.Translate = ScreenOcr.NeedsTranslate(b.Text, toEn);
                 if (b.Translate) items.Add(b.Text);
             }
-            if (items.Count == 0) { work.Dispose(); ov.SetStatus(toEn ? "没有需要译成英文的中文" : "没有需要翻译的外文", false); return; }
+            if (items.Count == 0) { work.Dispose(); ov.SetStatus(toEn ? "没有需要译成英文的中文" : "没有需要翻译的外文", false, true, false); return; }
 
-            Config c = cfg;
-            string engine = c.EffectiveEngine, used = engine, error = null, note = null;
-            Bitmap rendered = await Task.Run(delegate
+            Job job = null;
+            bool running = false;
+            Action run = async delegate
             {
-                string e1;
-                string[] res = Translator.TranslateList(c, engine, items, toEn, malay, out e1);
-                if (res == null && engine == "google" && c.ActiveAi != null)
+                if (running) return;
+                running = true;
+                ov.SetStatus("正在翻译…", false, true, false);
+                Config c = cfg;
+                string engine = c.EffectiveEngine, error = null, note = null;
+                if (engine == "google" && c.Fallback && c.ActiveAi != null && Translator.GoogleDown) { engine = c.ActiveAi; note = "谷歌连不上，已改用" + Config.AiName(engine); }
+                string used = engine;
+                job = new Job();
+                job.Cancelled = delegate { return ov.IsDisposed; };
+                job.OnLine = delegate(int n)
                 {
-                    string e2;
-                    res = Translator.TranslateList(c, c.ActiveAi, items, toEn, malay, out e2);
-                    if (res != null) { used = c.ActiveAi; note = "谷歌用不了，已改用" + Config.AiName(used); }
-                    else e1 = e2;
+                    try { ov.BeginInvoke((MethodInvoker)delegate { if (running) ov.SetStatus("正在翻译… " + Math.Min(n, items.Count) + "/" + items.Count, false, true, false); }); } catch { }
+                };
+                Bitmap rendered = null;
+                try
+                {
+                    rendered = await Task.Run(delegate
+                    {
+                        string e1;
+                        string[] res = Translator.TranslateList(c, engine, items, toEn, malay, job, out e1);
+                        if (res == null && engine == "google" && c.Fallback && c.ActiveAi != null && !ov.IsDisposed)
+                        {
+                            string e2;
+                            res = Translator.TranslateList(c, c.ActiveAi, items, toEn, malay, job, out e2);
+                            if (res != null) { used = c.ActiveAi; note = "谷歌用不了，已改用" + Config.AiName(used); }
+                            else e1 = e2;
+                        }
+                        if (res == null) { error = e1; return (Bitmap)null; }
+                        int k = 0;
+                        foreach (ScreenOcr.Block b in blocks) if (b.Translate) b.Trans = res[k++];
+                        return RegionRender.Render(work, blocks, toEn);
+                    });
                 }
-                if (res == null) { error = e1; return (Bitmap)null; }
-                int k = 0;
-                foreach (ScreenOcr.Block b in blocks) if (b.Translate) b.Trans = res[k++];
-                return RegionRender.Render(work, blocks, toEn);
-            });
-            work.Dispose();
-            if (ov.IsDisposed) { if (rendered != null) rendered.Dispose(); return; }
-            if (rendered == null) { ov.SetStatus(error ?? "翻译失败", true); return; }
-            StringBuilder copy = new StringBuilder();
-            foreach (ScreenOcr.Block b in blocks)
-            {
-                string t = b.Translate && !string.IsNullOrEmpty(b.Trans) ? b.Trans : b.Text;
-                if (copy.Length > 0) copy.Append("\r\n");
-                copy.Append(t);
-            }
-            ov.CopyText = copy.ToString();
-            ov.SetTranslated(rendered, note ?? (Config.AiName(used) + " · 按住空格看原文"));
+                catch (Exception ex) { error = "出错了：" + ex.Message; Log.Error("框选翻译", ex); }
+                running = false;
+                if (ov.IsDisposed) { work.Dispose(); if (rendered != null) rendered.Dispose(); return; }
+                if (rendered == null) { ov.SetStatus(error ?? "翻译失败", true, true, true); return; }
+                StringBuilder copy = new StringBuilder();
+                foreach (ScreenOcr.Block b in blocks)
+                {
+                    string t = b.Translate && !string.IsNullOrEmpty(b.Trans) ? b.Trans : b.Text;
+                    if (copy.Length > 0) copy.Append("\r\n");
+                    copy.Append(t);
+                }
+                ov.CopyText = copy.ToString();
+                ov.SetTranslated(rendered, note ?? (Config.AiName(used) + " · 按住空格看原文"));
+            };
+            ov.RetryRequested += run;
+            ov.FormClosed += delegate { if (job != null) job.Abort(); if (!running) work.Dispose(); };
+            run();
         }
 
         void TranslateClipboard()
@@ -3600,12 +4329,13 @@ namespace HuaciTranslator
 
         void Start(string text, Point at)
         {
-            cfg = Config.Load();
-            SyncMenu();
+            if (configWatch == null) { cfg = Config.Load(); SyncMenu(); }   // 平时改了配置会自动重新读，不用每次翻译都读一遍
             Popup old = current;
 
             text = text == null ? "" : text.Trim();
             bool toEn = Translator.ToEnglish(text);
+            string spoken = toEn ? text : Translator.CleanWord(text);        // 查音标、朗读用的：去掉两边带上的标点
+            if (Translator.IsSingleWord(spoken)) text = spoken;              // 单词就按去掉标点的来翻译，才有词典释义；短语保留标点（“Are you sure?” 是问句）
             bool malay = !toEn && Translator.IsMalay(text);
             bool wordMode = cfg.WordMode && !toEn && Translator.IsSingleWord(text);
             string direction = toEn ? "中 → 英" : DirectionLabel(malay ? "ms" : "en", wordMode);
@@ -3616,26 +4346,39 @@ namespace HuaciTranslator
             current = p;
             p.LockChanged += delegate(bool on, Point where) { SetLock(on, where); };
 
-            if (text.Length > cfg.MaxChars) text = text.Substring(0, cfg.MaxChars);
-            string src = text;
+            if (text.Length > cfg.MaxChars)
+            {
+                p.BaseNote = "文字太长（" + text.Length + " 字），只翻译前 " + cfg.MaxChars + " 字。上限可以在配置里改 max_chars。";
+                text = text.Substring(0, cfg.MaxChars);
+            }
+            string src = text, engineNow = cfg.EffectiveEngine;
             p.EngineRequested += delegate(string eng)
             {
                 SetEngine(eng);
-                RunJob(p, src, eng, toEn, malay, wordMode, false);
+                engineNow = eng;
+                if (src.Length > 0) RunJob(p, src, eng, toEn, malay, wordMode, false);
             };
-            if (cfg.Phonetic && !toEn && !malay && Phonetics.Eligible(text))
+            p.RetryRequested += delegate { if (src.Length > 0) RunJob(p, src, engineNow, toEn, malay, wordMode, true); };
+            p.FormClosed += delegate { if (p.Job != null) p.Job.Abort(); };
+            if (cfg.Phonetic && !toEn && !malay && Phonetics.Eligible(spoken))
             {
-                p.SpeakText = src;
+                p.SpeakText = Phonetics.Plain(spoken);
                 p.SpeakHint = "点击朗读" + (cfg.SpeakHotkey.Length > 0 ? "；按 " + cfg.SpeakHotkey + " 英式、美式依次读一遍" : "");
-                p.SpeakRequested += delegate(int type) { Speaker.Speak(src, type); };
-                p.SpeakAllRequested += delegate { Speaker.Speak(src, p.SpeakOrder); };
+                p.SpeakRequested += delegate(int type) { Speaker.Speak(p.SpeakText, type); };
+                p.SpeakAllRequested += delegate { Speaker.Speak(p.SpeakText, p.SpeakOrder); };
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    string[] ph = null;
-                    try { ph = Phonetics.Lookup(src); } catch (Exception ex) { Log.Error("查音标", ex); }
-                    Ui(p, delegate { p.SetPhonetics(ph == null ? null : ph[0], ph == null ? null : ph[1]); });
+                    Phonetics.Entry ph = null;
+                    try { ph = Phonetics.Lookup(spoken); } catch (Exception ex) { Log.Note("查音标", spoken + "：" + ex.Message); }
+                    Ui(p, delegate
+                    {
+                        if (ph != null && ph.Word != null) p.SpeakText = ph.Word;    // 按词典里的标准写法取录音，和显示的音标对得上
+                        p.SetPhonetics(ph == null ? null : ph.Uk, ph == null ? null : ph.Us);
+                        Speaker.Prefetch(p.SpeakText, p.SpeakOrder);
+                    });
                 });
             }
+            p.Expect(text, toEn, wordMode);
             if (useLock) p.ShowFixed(lockPt); else p.ShowAt(at);
             if (old != null && !old.IsGone) old.Close();   // 新框显示后再关旧框
             p.FormClosed += delegate { UpdateSpeakKey(); };
@@ -3658,6 +4401,13 @@ namespace HuaciTranslator
 
         void RunJob(Popup p, string text, string engine, bool toEn, bool malay, bool wordMode, bool allowFallback)
         {
+            if (p.Job != null) p.Job.Abort();
+            if (engine == "google" && allowFallback && cfg.Fallback && cfg.ActiveAi != null && Translator.GoogleDown)
+            {
+                RunJob(p, text, cfg.ActiveAi, toEn, malay, wordMode, false);
+                p.AddNote("谷歌刚才连不上，这几分钟先直接用 " + Config.AiName(cfg.ActiveAi) + "。");
+                return;
+            }
             int gen = p.BeginJob(engine);
             if (engine != "google" && cfg.KeyOf(engine).Length == 0)
             {
@@ -3666,6 +4416,7 @@ namespace HuaciTranslator
             }
             Config c = cfg;
             Job job = new Job();
+            p.Job = job;
             job.Cancelled = delegate { return p.IsGone || p.Generation != gen; };
             job.OnDelta = delegate(string piece) { Ui(p, delegate { p.Append(gen, piece); }); };
             job.OnDone = delegate { Ui(p, delegate { p.Finish(gen); }); };
@@ -3683,7 +4434,7 @@ namespace HuaciTranslator
                     if (engine == "google" && allowFallback && c.Fallback && backup != null && p.Generation == gen)
                     {
                         RunJob(p, text, backup, toEn, malay, wordMode, false);
-                        p.SetNote("谷歌暂时用不了，这次已自动改用 " + Config.AiName(backup) + "。");
+                        p.AddNote("谷歌暂时用不了，这次已自动改用 " + Config.AiName(backup) + "。");
                     }
                     else p.Fail(gen, err, false);
                 });
@@ -3755,8 +4506,10 @@ namespace HuaciTranslator
         protected override void ExitThreadCore()
         {
             if (current != null && !current.IsGone) current.Close();
+            if (regionOverlay != null && !regionOverlay.IsDisposed) regionOverlay.Close();
             Speaker.Stop();
-            rehook.Stop();
+            configTimer.Stop();
+            if (configWatch != null) configWatch.Dispose();
             watcher.Dispose();
             hotkey.Dispose();
             speakKey.Dispose();

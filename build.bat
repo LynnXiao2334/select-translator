@@ -28,7 +28,7 @@ echo 正在编译……
   /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll ^
   /r:"%FW%System.Runtime.dll" /r:"%FW%System.Runtime.WindowsRuntime.dll" ^
   /r:"%WM%\Windows.Foundation.winmd" /r:"%WM%\Windows.Globalization.winmd" /r:"%WM%\Windows.Graphics.winmd" ^
-  /r:"%WM%\Windows.Media.winmd" /r:"%WM%\Windows.Security.winmd" /r:"%WM%\Windows.Storage.winmd" ^
+  /r:"%WM%\Windows.Media.winmd" /r:"%WM%\Windows.Security.winmd" /r:"%WM%\Windows.Storage.winmd" /r:"%WM%\Windows.ApplicationModel.winmd" ^
   HuaciTranslator.cs
 if errorlevel 1 (
   echo.
